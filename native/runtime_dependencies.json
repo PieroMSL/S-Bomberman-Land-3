@@ -1,0 +1,43 @@
+{
+  "local_dlls": [
+    "avcodec-61.dll",
+    "avutil-59.dll",
+    "brotlicommon.dll",
+    "brotlidec.dll",
+    "brotlienc.dll",
+    "jxl.dll",
+    "jxl_cms.dll",
+    "jxl_threads.dll",
+    "libsharpyuv.dll",
+    "libwebp.dll",
+    "libwebpmux.dll",
+    "swresample-5.dll",
+    "swscale-8.dll",
+    "zlib1.dll"
+  ],
+  "system_dlls": [
+    "GDI32.dll",
+    "KERNEL32.dll",
+    "MSVCP140.dll",
+    "SHELL32.dll",
+    "USER32.dll",
+    "VCRUNTIME140.dll",
+    "VCRUNTIME140_1.dll",
+    "WINMM.dll",
+    "api-ms-win-crt-convert-l1-1-0.dll",
+    "api-ms-win-crt-environment-l1-1-0.dll",
+    "api-ms-win-crt-filesystem-l1-1-0.dll",
+    "api-ms-win-crt-heap-l1-1-0.dll",
+    "api-ms-win-crt-locale-l1-1-0.dll",
+    "api-ms-win-crt-math-l1-1-0.dll",
+    "api-ms-win-crt-runtime-l1-1-0.dll",
+    "api-ms-win-crt-stdio-l1-1-0.dll",
+    "api-ms-win-crt-string-l1-1-0.dll",
+    "api-ms-win-crt-time-l1-1-0.dll",
+    "api-ms-win-crt-utility-l1-1-0.dll",
+    "bcrypt.dll",
+    "ole32.dll"
+  ],
+  "method": "Transitive PE import table closure; system DLL presence checked on this Windows installation",
+  "missing": []
+}

@@ -147,7 +147,7 @@ namespace
             uint32_t width = 0, height = 0, displayFbp = 0;
             bool pending = false;
         };
-        std::array<ReadbackSlot, 2> readbackRing{};
+        std::array<ReadbackSlot, 3> readbackRing{};
         uint64_t readbackSubmissions = 0;
 
         void observeRegister(uint8_t addr, uint64_t value)
@@ -474,7 +474,10 @@ namespace
             // No frame resources are reused until their own fence has been waited.
             // BL3_PGS_READBACK_RING=1 opts in; the legacy synchronous path remains default.
             static const bool ringEnabled = std::getenv("BL3_PGS_READBACK_RING") != nullptr;
-            const size_t submitIndex = size_t(++readbackSubmissions & 1u);
+            // Depth 3 gives the GPU an additional frame of overlap; default remains depth 2.
+            static const size_t ringDepth = std::getenv("BL3_PGS_READBACK_DEPTH") &&
+                std::strcmp(std::getenv("BL3_PGS_READBACK_DEPTH"), "3") == 0 ? 3u : 2u;
+            const size_t submitIndex = size_t(++readbackSubmissions % ringDepth);
             ReadbackSlot *submitSlot = ringEnabled ? &readbackRing[submitIndex] : nullptr;
             Vulkan::BufferHandle &destination = ringEnabled ? submitSlot->buffer : readbackBuffer;
             if (ringEnabled && submitSlot->pending)
@@ -501,11 +504,11 @@ namespace
                 submitSlot->height = h;
                 submitSlot->displayFbp = uint32_t(request.dispfb1 & 511);
                 submitSlot->pending = true;
-                if (readbackSubmissions == 1u)
-                    return {}; // Prime the ring; no completed prior frame yet.
+                if (readbackSubmissions < ringDepth)
+                    return {}; // Prime the ring; no completed older frame yet.
             }
 
-            ReadbackSlot *readySlot = ringEnabled ? &readbackRing[submitIndex ^ 1u] : nullptr;
+            ReadbackSlot *readySlot = ringEnabled ? &readbackRing[(submitIndex + 1u) % ringDepth] : nullptr;
             Vulkan::Fence &readyFence = ringEnabled ? readySlot->fence : fence;
             Vulkan::BufferHandle &readyBuffer = ringEnabled ? readySlot->buffer : readbackBuffer;
             if (ringEnabled && !readySlot->pending)

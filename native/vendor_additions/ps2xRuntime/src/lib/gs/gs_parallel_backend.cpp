@@ -133,6 +133,7 @@ namespace
         mutable uint64_t readbacks = 0; // VRAM maps and LOCAL->HOST transfers (not scanout readbacks)
         uint64_t presents = 0;
         uint64_t gifNs = 0, rawNs = 0, clearNs = 0, scanoutNs = 0;
+        uint64_t vsyncNs = 0, fenceWaitNs = 0, cpuCopyNs = 0;
         uint64_t finishNs = 0, finishes = 0;
         uint64_t gifPackets = 0, rawWrites = 0, clears = 0;
         Vulkan::BufferHandle readbackBuffer;
@@ -429,7 +430,10 @@ namespace
             info.dst_stage = VK_PIPELINE_STAGE_2_COPY_BIT;
             info.dst_access = VK_ACCESS_2_TRANSFER_READ_BIT;
             info.crtc_offsets = true;
+            const auto vsyncStart = std::chrono::steady_clock::now();
             auto scanout = gs.vsync(info);
+            vsyncNs += std::chrono::duration_cast<std::chrono::nanoseconds>(
+                           std::chrono::steady_clock::now() - vsyncStart).count();
             if (++presents % 600 == 0)
                 std::cerr << "[pgs] presents=" << presents << " vram/fifo readbacks=" << readbacks << std::hex
                           << " pmode=" << request.pmode << " smode2=" << request.smode2 << " dispfb1=" << request.dispfb1
@@ -467,17 +471,23 @@ namespace
                          VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT);
             Vulkan::Fence fence;
             vk.device.submit(cmd, &fence);
+            const auto fenceStart = std::chrono::steady_clock::now();
             lock.unlock();
             fence->wait();
             lock.lock();
+            fenceWaitNs += std::chrono::duration_cast<std::chrono::nanoseconds>(
+                               std::chrono::steady_clock::now() - fenceStart).count();
 
             PresentationFrame frame;
             frame.width = w;
             frame.height = h;
+            const auto copyStart = std::chrono::steady_clock::now();
             const auto *mapped = static_cast<const uint8_t *>(
                 vk.device.map_host_buffer(*readbackBuffer, Vulkan::MEMORY_ACCESS_READ_BIT));
             frame.pixels.assign(mapped, mapped + bytes);
             vk.device.unmap_host_buffer(*readbackBuffer, Vulkan::MEMORY_ACCESS_READ_BIT);
+            cpuCopyNs += std::chrono::duration_cast<std::chrono::nanoseconds>(
+                             std::chrono::steady_clock::now() - copyStart).count();
             frame.displayFbp = frame.sourceFbp = uint32_t(request.dispfb1 & 511);
             scanoutNs += std::chrono::duration_cast<std::chrono::nanoseconds>(
                             std::chrono::steady_clock::now() - start).count();
@@ -489,6 +499,9 @@ namespace
                           << " clear_n=" << clears
                           << " clear_ms=" << clearNs / 1e6
                           << " scanout_ms=" << scanoutNs / 1e6
+                          << " vsync_ms=" << vsyncNs / 1e6
+                          << " fence_wait_ms=" << fenceWaitNs / 1e6
+                          << " cpu_copy_ms=" << cpuCopyNs / 1e6
                           << " finish_n=" << finishes << " finish_ms=" << finishNs / 1e6
                           << " readbacks=" << readbacks << '\n';
             return frame;

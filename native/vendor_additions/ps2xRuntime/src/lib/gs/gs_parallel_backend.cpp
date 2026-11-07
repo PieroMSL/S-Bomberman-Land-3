@@ -124,6 +124,7 @@ namespace
             std::lock_guard<std::recursive_mutex> guard;
             explicit Lock(std::recursive_mutex &m) : guard(m) { Util::register_thread_index(0); }
         };
+        static bool perfEnabled() { static const bool enabled = std::getenv("BL3_GS_PERF") != nullptr; return enabled; }
         uint64_t bitblt = 0, trxreg = 0;
         GSTransferSnapshot transfer;
         size_t transferBytes = 0, uploadedBytes = 0;
@@ -239,17 +240,24 @@ namespace
 
         bool on_finish(uint64_t) override
         {
-            const auto start = std::chrono::steady_clock::now();
-            gs.flush();
-            const auto flushed = std::chrono::steady_clock::now();
-            vk.device.wait_idle();
-            const auto idleDone = std::chrono::steady_clock::now();
+            if (perfEnabled())
+            {
+                const auto start = std::chrono::steady_clock::now();
+                gs.flush();
+                const auto flushed = std::chrono::steady_clock::now();
+                vk.device.wait_idle();
+                const auto idleDone = std::chrono::steady_clock::now();
+                finishFlushNs += std::chrono::duration_cast<std::chrono::nanoseconds>(flushed - start).count();
+                finishIdleNs += std::chrono::duration_cast<std::chrono::nanoseconds>(idleDone - flushed).count();
+                finishNs += std::chrono::duration_cast<std::chrono::nanoseconds>(idleDone - start).count();
+                ++finishes;
+            }
+            else
+            {
+                gs.flush();
+                vk.device.wait_idle();
+            }
             priv.csr.fetch_or(2);
-            finishFlushNs += std::chrono::duration_cast<std::chrono::nanoseconds>(flushed - start).count();
-            finishIdleNs += std::chrono::duration_cast<std::chrono::nanoseconds>(idleDone - flushed).count();
-            finishNs += std::chrono::duration_cast<std::chrono::nanoseconds>(
-                            std::chrono::steady_clock::now() - start).count();
-            ++finishes;
             return false;
         }
 
@@ -319,7 +327,7 @@ namespace
                 return;
             // Two clock reads per GIF packet are expensive when thousands of
             // packets are submitted. Preserve them only for diagnostic runs.
-            static const bool measureGif = std::getenv("BL3_GS_PERF") != nullptr;
+            const bool measureGif = perfEnabled();
             const auto start = measureGif ? std::chrono::steady_clock::now()
                                           : std::chrono::steady_clock::time_point{};
             // The native runtime submits independently framed DMA buffers. Its CPU
@@ -339,7 +347,9 @@ namespace
         void WriteRegisterRaw(uint8_t addr, uint64_t value) override
         {
             Lock lock(mutex);
-            const auto start = std::chrono::steady_clock::now();
+            const bool measure = perfEnabled();
+            const auto start = measure ? std::chrono::steady_clock::now()
+                                       : std::chrono::steady_clock::time_point{};
             if (addr >= 128)
                 return; // Reserved addresses never index upstream's 128-entry table.
             observeRegister(addr, value);
@@ -363,9 +373,12 @@ namespace
                 return;
             }
             gs.write_register(static_cast<ParallelGS::RegisterAddr>(addr), value);
-            rawNs += std::chrono::duration_cast<std::chrono::nanoseconds>(
-                         std::chrono::steady_clock::now() - start).count();
-            ++rawWrites;
+            if (measure)
+            {
+                rawNs += std::chrono::duration_cast<std::chrono::nanoseconds>(
+                             std::chrono::steady_clock::now() - start).count();
+                ++rawWrites;
+            }
         }
 
         void Submit(const GSPrimitiveBatch &) override
@@ -432,7 +445,9 @@ namespace
             std::lock_guard<std::mutex> presentLock(presentMutex);
             std::unique_lock<std::recursive_mutex> lock(mutex);
             Util::register_thread_index(0);
-            const auto start = std::chrono::steady_clock::now();
+            const bool measure = perfEnabled();
+            const auto start = measure ? std::chrono::steady_clock::now()
+                                       : std::chrono::steady_clock::time_point{};
             gs.flush();
             auto &p = gs.get_priv_register_state();
             p.qwords_lo[0] = request.pmode;
@@ -453,10 +468,12 @@ namespace
             info.dst_stage = VK_PIPELINE_STAGE_2_COPY_BIT;
             info.dst_access = VK_ACCESS_2_TRANSFER_READ_BIT;
             info.crtc_offsets = true;
-            const auto vsyncStart = std::chrono::steady_clock::now();
+            const auto vsyncStart = measure ? std::chrono::steady_clock::now()
+                                            : std::chrono::steady_clock::time_point{};
             auto scanout = gs.vsync(info);
-            vsyncNs += std::chrono::duration_cast<std::chrono::nanoseconds>(
-                           std::chrono::steady_clock::now() - vsyncStart).count();
+            if (measure)
+                vsyncNs += std::chrono::duration_cast<std::chrono::nanoseconds>(
+                               std::chrono::steady_clock::now() - vsyncStart).count();
             if (++presents % 600 == 0)
                 std::cerr << "[pgs] presents=" << presents << " vram/fifo readbacks=" << readbacks << std::hex
                           << " pmode=" << request.pmode << " smode2=" << request.smode2 << " dispfb1=" << request.dispfb1
@@ -464,7 +481,7 @@ namespace
                           << " display2=" << request.display2 << std::dec << std::endl;
             if (!scanout.image)
             {
-                if (presents <= 8u || presents % 10u == 0u)
+                if (measure && (presents <= 8u || presents % 10u == 0u))
                     std::cerr << "[pgs:perf] no scanout presents=" << presents
                               << " gif_packets=" << gifPackets
                               << " gif_ms=" << gifNs / 1e6
@@ -522,34 +539,39 @@ namespace
             Vulkan::BufferHandle &readyBuffer = ringEnabled ? readySlot->buffer : readbackBuffer;
             if (ringEnabled && !readySlot->pending)
                 throw std::logic_error("parallel-gs readback ring has no pending frame");
-            const auto fenceStart = std::chrono::steady_clock::now();
+            const auto fenceStart = measure ? std::chrono::steady_clock::now()
+                                            : std::chrono::steady_clock::time_point{};
             lock.unlock();
             readyFence->wait();
             lock.lock();
-            fenceWaitNs += std::chrono::duration_cast<std::chrono::nanoseconds>(
-                               std::chrono::steady_clock::now() - fenceStart).count();
+            if (measure)
+                fenceWaitNs += std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                   std::chrono::steady_clock::now() - fenceStart).count();
 
             PresentationFrame frame;
             frame.width = ringEnabled ? readySlot->width : w;
             frame.height = ringEnabled ? readySlot->height : h;
             const VkDeviceSize readyBytes = VkDeviceSize(frame.width) * frame.height * 4;
-            const auto copyStart = std::chrono::steady_clock::now();
+            const auto copyStart = measure ? std::chrono::steady_clock::now()
+                                           : std::chrono::steady_clock::time_point{};
             const auto *mapped = static_cast<const uint8_t *>(
                 vk.device.map_host_buffer(*readyBuffer, Vulkan::MEMORY_ACCESS_READ_BIT));
             frame.pixels.assign(mapped, mapped + readyBytes);
             vk.device.unmap_host_buffer(*readyBuffer, Vulkan::MEMORY_ACCESS_READ_BIT);
             frame.displayFbp = frame.sourceFbp =
                 ringEnabled ? readySlot->displayFbp : uint32_t(request.dispfb1 & 511);
-            cpuCopyNs += std::chrono::duration_cast<std::chrono::nanoseconds>(
-                             std::chrono::steady_clock::now() - copyStart).count();
+            if (measure)
+                cpuCopyNs += std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                 std::chrono::steady_clock::now() - copyStart).count();
             if (ringEnabled)
             {
                 readySlot->fence = {};
                 readySlot->pending = false;
             }
-            scanoutNs += std::chrono::duration_cast<std::chrono::nanoseconds>(
-                            std::chrono::steady_clock::now() - start).count();
-            if (presents <= 8u || presents % 10u == 0u)
+            if (measure)
+                scanoutNs += std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                std::chrono::steady_clock::now() - start).count();
+            if (measure && (presents <= 8u || presents % 10u == 0u))
                 std::cerr << "[pgs:perf] presents=" << presents
                           << " gif_packets=" << gifPackets
                           << " gif_ms=" << gifNs / 1e6
@@ -596,7 +618,9 @@ namespace
         bool ClearFramebuffer(const GSContext &context, uint32_t rgba) override
         {
             Lock lock(mutex);
-            const auto start = std::chrono::steady_clock::now();
+            const bool measure = perfEnabled();
+            const auto start = measure ? std::chrono::steady_clock::now()
+                                       : std::chrono::steady_clock::time_point{};
             gs.map_vram_read(0, VramSize);
             auto *mapped = static_cast<uint8_t *>(gs.map_vram_write(0, VramSize));
             GSCpuBackend clearBackend;
@@ -604,9 +628,12 @@ namespace
             const bool result = clearBackend.ClearFramebuffer(context, rgba);
             gs.end_vram_write(0, VramSize);
             ++readbacks;
-            clearNs += std::chrono::duration_cast<std::chrono::nanoseconds>(
-                           std::chrono::steady_clock::now() - start).count();
-            ++clears;
+            if (measure)
+            {
+                clearNs += std::chrono::duration_cast<std::chrono::nanoseconds>(
+                               std::chrono::steady_clock::now() - start).count();
+                ++clears;
+            }
             return result;
         }
 

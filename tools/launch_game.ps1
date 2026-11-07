@@ -53,11 +53,12 @@ try {
     if (Get-Process -Name BombermanLand3 -ErrorAction SilentlyContinue) { throw 'Ya hay una instancia de Bomberman abierta. Cierra esa ventana antes de iniciar otra.' }
     $runDirectory = Join-Path $projectRoot ('reports/runs/' + (Get-Date -Format 'yyyyMMdd_HHmmss_fff'))
     New-Item -ItemType Directory -Path $runDirectory -Force | Out-Null
-    foreach ($name in @('BL3_INPUT_FILE','BL3_BACKGROUND','BL3_TRACE','BL3_PAD_AUDIT','BL3_RPC_AUDIT','BL3_CAPTURE','BL3_RAM_SNAPSHOT','BL3_DMA_DUMP','BL3_EVENT_DUMP','BL3_WATCH_EVENT')) {
+    foreach ($name in @('BL3_INPUT_FILE','BL3_BACKGROUND','BL3_TRACE','BL3_PAD_AUDIT','BL3_RPC_AUDIT','BL3_CAPTURE','BL3_RAM_SNAPSHOT','BL3_DMA_DUMP','BL3_EVENT_DUMP','BL3_WATCH_EVENT','BL3_GS_PERF')) {
         Remove-Item -LiteralPath "Env:$name" -ErrorAction SilentlyContinue
     }
     if ($Diagnostics) {
         $env:BL3_TRACE = '1'
+        $env:BL3_GS_PERF = '1'
         $env:BL3_PAD_AUDIT = '1'
         $env:BL3_RPC_AUDIT = '1'
         $env:BL3_CAPTURE = Join-Path $runDirectory 'frame.png'

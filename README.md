@@ -4,6 +4,12 @@ Abre **Lanzar Bomberman Land 3.cmd** o el acceso directo **Bomberman Land 3 - Co
 
 El proyecto está en desarrollo. Consulta `reports/exit_callbacks_result.json` y `native/ESTADO.md` para el último resultado comprobado. Una compilación correcta no garantiza menú ni partida funcionales. La traducción está fuera del alcance actual.
 
+## Copia de código en GitHub
+
+Este repositorio publica únicamente código, configuración y documentación del port. La ISO, los recursos originales, los ejecutables, las fuentes recompiladas generadas, las partidas guardadas y los registros de ejecución permanecen en la computadora local. El código base del runtime es [ran-j/PS2Recomp](https://github.com/ran-j/PS2Recomp), revisión `e5636981a1c9de368f6b71e819c3dc188dfedbf4`. Sus cambios locales están en `native/PS2Recomp.local.patch`; los seis archivos nuevos del runtime están en `native/vendor_additions/` con las mismas rutas relativas. ParaLLEl-GS se obtiene de [Arntzen-Software/parallel-gs](https://github.com/Arntzen-Software/parallel-gs), revisión `3a66c1976170cbc2cb53a3593fabbc7c4b2ccfbd`.
+
+La copia de GitHub permite revisar y proponer cambios, pero no reproduce la compilación sin los recursos y las fuentes generadas que se conservan localmente. El runtime local no se ha sustituido por la copia publicada.
+
 | Componente | Ruta |
 |---|---|
 | Ejecutable vigente y DLL | `native/build/tools/ps2xRuntime/BombermanLand3.exe` |

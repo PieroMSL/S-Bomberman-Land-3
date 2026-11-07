@@ -20,6 +20,9 @@ public class RecoverPS2StateCallbacks extends GhidraScript {
     JsonObject candidate=item.getAsJsonObject();long pc=candidate.get("entry").getAsLong();boolean confirmed=false;
     for(JsonElement edge:candidate.getAsJsonArray("candidate_setter_arguments")) {
      JsonObject site=edge.getAsJsonObject();
+     if(site.has("table_address") &&
+        Integer.toUnsignedLong(getInt(toAddr(site.get("argument_site").getAsLong()))) == pc &&
+        getInstructionAt(toAddr(pc)) != null) confirmed=true;
      for(Reference ref:currentProgram.getReferenceManager().getReferencesFrom(toAddr(site.get("argument_site").getAsLong())))
       if(ref.getToAddress().equals(toAddr(pc)) && !ref.getReferenceType().isFlow())confirmed=true;
     }

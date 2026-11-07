@@ -6,9 +6,14 @@ import os
 import sys
 import time
 import subprocess
+import argparse
+import shutil
 from pathlib import Path
 
 def main():
+    parser = argparse.ArgumentParser(description='Exercise an explicit save choice on an isolated memory card; inspect captured screens before certifying UI behavior.')
+    parser.add_argument('--choice', required=True, choices=('yes', 'no'))
+    args = parser.parse_args()
     project_root = Path(__file__).resolve().parent.parent
     exe = project_root / "native" / "build" / "tools" / "ps2xRuntime" / "BombermanLand3.exe"
     elf = project_root / "work" / "original" / "SLPM_626.43"
@@ -20,6 +25,13 @@ def main():
 
     run_dir = project_root / "reports" / "runs" / f"save_validation_{time.strftime('%Y%m%d_%H%M%S')}"
     run_dir.mkdir(parents=True, exist_ok=True)
+    # The game locates its memory card beside the EXE. Never exercise this on user saves.
+    isolated_bin = run_dir / 'bin'
+    isolated_bin.mkdir()
+    for dependency in exe.parent.glob('*.dll'):
+        os.link(dependency, isolated_bin / dependency.name)
+    shutil.copy2(exe, isolated_bin / exe.name)
+    exe = isolated_bin / exe.name
     
     input_file = run_dir / "input.txt"
     input_file.write_text("ffff\n")
@@ -50,7 +62,7 @@ def main():
         )
         
         start_time = time.time()
-        max_duration = 120.0  # Allow up to 2 minutes
+        max_duration = 240.0
         
         def set_button(val):
             input_file.write_text(f"{val}\n")
@@ -101,6 +113,8 @@ def main():
                             print(f"[MC] {line}")
                             if "service=GetDir" in line:
                                 seen_getdir = True
+                        if '[MC] GetDir' in line:
+                            seen_getdir = True
                         if "bislpm" in line.lower():
                             print(f"[MC-EVENT] {line}")
                         if "open port=" in line.lower() or "mcopen" in line.lower():
@@ -114,18 +128,29 @@ def main():
                             seen_mc_close = True
                 
                 # If GetDir was seen, the game has finished boot/MPEG and is at the memory card dialog!
-                if seen_getdir and (now - last_pulse_time) >= 2.0 and dialog_pulse_count < 15:
-                    print(f"[{elapsed:.1f}s] Dialog active (GetDir detected). Sending Circle (pulse {dialog_pulse_count + 1})...")
+                if seen_getdir and dialog_pulse_count == 0:
+                    print(f"[{elapsed:.1f}s] Card query observed; exercising explicit choice {args.choice}. Inspect frame.png to verify the screen.")
+                    time.sleep(5)
+                    if args.choice == 'no':
+                        set_button('ffbf')
+                        time.sleep(0.5)
+                        set_button('ffff')
+                        time.sleep(1)
                     pulse_circle(0.35)
-                    dialog_pulse_count += 1
+                    dialog_pulse_count = 1
                     last_pulse_time = time.time()
-                    
-                    # If we've sent several pulses after GetDir and MC write/close happened, or wait 10 pulses
-                    if dialog_pulse_count >= 8 and (seen_mc_close or seen_mc_write):
-                        print(f"[{elapsed:.1f}s] Save operation observed and confirmed. Continuing to observe...")
+                if args.choice == 'no' and dialog_pulse_count == 1 and now-last_pulse_time >= 6:
+                    # Original follow-up asks whether to start without creating data, default No.
+                    set_button('ffef')
+                    time.sleep(0.5)
+                    set_button('ffff')
+                    time.sleep(1)
+                    pulse_circle()
+                    dialog_pulse_count = 2
+                    last_pulse_time = time.time()
                 
                 # Also if after 15 pulses, wait another 5 seconds to capture final state
-                if dialog_pulse_count >= 15 and (now - last_pulse_time) >= 8.0:
+                if dialog_pulse_count >= (2 if args.choice == 'no' else 1) and (now - last_pulse_time) >= 30.0:
                     print(f"[{elapsed:.1f}s] Test sequence complete. Wrapping up...")
                     break
                 
@@ -139,23 +164,27 @@ def main():
                     proc.kill()
                     proc.wait()
 
-    saves_dir = project_root / "native" / "build" / "tools" / "ps2xRuntime" / "saves"
+    saves_dir = isolated_bin / 'saves'
+    seen_missing_target |= '[guest-branch:missing-target]' in stderr_file.read_text(encoding='utf-8', errors='replace')
+    save_files = [path for path in saves_dir.rglob('*') if path.is_file()]
     print("\n--- RESULTS ---")
     print(f"Run dir: {run_dir}")
     print(f"Missing target observed: {seen_missing_target}")
     if saves_dir.exists():
-        save_files = list(saves_dir.rglob("*"))
         print(f"Files in {saves_dir}:")
         for sf in save_files:
             rel = sf.relative_to(saves_dir)
-            if sf.is_file():
-                print(f"  FILE: {rel} ({sf.stat().st_size} bytes)")
-            else:
-                print(f"  DIR:  {rel}")
+            print(f"  FILE: {rel} ({sf.stat().st_size} bytes)")
     else:
         print(f"Saves dir does not exist: {saves_dir}")
         
     print(f"Capture image exists: {capture_file.exists()} ({capture_file.stat().st_size if capture_file.exists() else 0} bytes)")
+    save_data = saves_dir / 'BISLPM-62643' / 'BISLPM-62643'
+    files_match = not save_files if args.choice == 'no' else save_data.is_file() and save_data.stat().st_size > 0
+    if seen_missing_target or dialog_pulse_count != (2 if args.choice == 'no' else 1) or not files_match:
+        print('Unexpected result for the requested choice; inspect the isolated run.')
+        sys.exit(1)
+    print('Input sequence completed. Save/load and visual correctness are not automatically certified.')
 
 if __name__ == "__main__":
     main()

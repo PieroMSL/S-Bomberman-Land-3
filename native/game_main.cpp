@@ -45,10 +45,24 @@ void sub_00265810_0x265810(uint8_t*, R5900Context*, PS2Runtime*);
 #include "flow_bindings.inc"
 #undef BL3_FLOW
 
-static void installFlowBindings(PS2Runtime& runtime) {
-#define BL3_FLOW(Address, Symbol) runtime.replaceFunction(Address, Symbol);
+struct FlowBinding { uint32_t address; PS2Runtime::RecompiledFunction function; };
+static constexpr FlowBinding flowBindings[] = {
+#define BL3_FLOW(Address, Symbol) {Address, Symbol},
 #include "flow_bindings.inc"
 #undef BL3_FLOW
+};
+static void installFlowBindings(PS2Runtime& runtime) {
+    for (const auto& binding : flowBindings)
+        runtime.replaceFunction(binding.address, binding.function);
+}
+
+static void installSceneStateBindings(PS2Runtime& runtime) {
+    // Preserve the complete original body and every scheduler resume address.
+    for (uint32_t pc : {0x265810u, 0x265828u, 0x26585cu, 0x265890u,
+                       0x26589cu, 0x2658b4u, 0x2658c0u, 0x2658c8u,
+                       0x2658e0u, 0x265910u, 0x26593cu, 0x26594cu,
+                       0x265984u, 0x2659a0u, 0x2659acu})
+        runtime.replaceFunction(pc, sub_00265810_0x265810);
 }
 
 void FUN_00140060_0x140060(uint8_t*, R5900Context*, PS2Runtime*);
@@ -197,10 +211,14 @@ static int testInterruptMask() {
     auto ownedRuntime = std::make_unique<PS2Runtime>();
     auto& runtime = *ownedRuntime;
     installFlowBindings(runtime);
-#define BL3_FLOW(Address, Symbol) if (!runtime.hasFunction(Address)) throw std::runtime_error("Recovered guest entry is not registered: " #Address);
-#include "flow_bindings.inc"
-#undef BL3_FLOW
-    for (uint32_t entry : {0x156520u, 0x235f40u, 0x2562d0u, 0x145d3cu, 0x146284u, 0x23be38u})
+    installSceneStateBindings(runtime);
+    for (const auto& binding : flowBindings)
+        if (!runtime.hasFunction(binding.address))
+            throw std::runtime_error("Recovered guest entry is not registered: " + std::to_string(binding.address));
+    for (uint32_t entry : {0x156520u, 0x235f40u, 0x2562d0u, 0x145d3cu, 0x146284u, 0x23be38u,
+                           0x199060u, 0x199070u, 0x199078u, 0x199084u,
+                           0x1c7760u, 0x1c7778u, 0x1c7784u, 0x265810u, 0x265984u,
+                           0x26cad0u, 0x26cb10u, 0x26cd70u, 0x26cde0u, 0x277ac4u})
         if (!runtime.hasFunction(entry)) throw std::runtime_error("Original startup worker/callback/fragment entry is not registered");
     std::vector<uint8_t> ram(PS2_RAM_SIZE);
     R5900Context context{};
@@ -335,11 +353,25 @@ static int testInterruptMask() {
             !(memory.read32(0x1000e010u) & 2u) || causes != std::vector<uint32_t>{1u})
             throw std::runtime_error("VIF1 END chain completion/register/interrupt test failed");
     }
+    // The first story frame contains 10,621 tags. Its completion must wake the VIF1 worker.
+    constexpr uint32_t chainStart = 0x10000u;
+    constexpr uint32_t chainEnd = chainStart + (10621u - 1u) * 16u;
+    for (uint32_t tag = chainStart; tag < chainEnd; tag += 16u)
+        memory.write32(tag, 0x10000000u); // CNT with no payload.
+    memory.write32(chainEnd, 0x70000000u);
+    memory.write32(0x1000e010u, 2u);
+    memory.write32(0x10009030u, chainStart);
+    memory.write32(0x10009000u, 0x1c5u);
+    if ((memory.read32(0x10009000u) & 0x100u) ||
+        memory.read32(0x10009030u) != chainEnd ||
+        !(memory.read32(0x1000e010u) & 2u) ||
+        memory.consumeCompletedDmacCauses() != std::vector<uint32_t>{1u})
+        throw std::runtime_error("Long VIF1 DMA chain did not complete");
     memory.m_ioRegisters[0x10009000u] = 0x100u;
     if (memory.read32(0x10009000u) != 0x100u || memory.read32(0x10009000u) != 0x100u)
         throw std::runtime_error("Reading VIF1 CHCR must not finish DMA");
     memory.m_ioRegisters[0x10009000u] = 0;
-    std::cout << "Kernel/PAD/VIF continuation and DMA END registers/completion/interrupt checks passed.\n";
+    std::cout << "Kernel/PAD/VIF continuation, DMA END and 10,621-tag VIF1 checks passed.\n";
     return 0;
 }
 
@@ -391,21 +423,8 @@ int main(int argc, char** argv) {
         // Scene-state function reached through the object vtable at 0x149794. The
         // code-range export split it into fragments, so the complete recovered body
         // is registered explicitly.
-        runtime.replaceFunction(0x00265810u, sub_00265810_0x265810);
-        // The function's entry switch also resumes at call return sites and loop
-        // checkpoints. The dense table omitted the whole range, so mirror the
-        // continuation aliases produced by the original full generation.
-        static constexpr uint32_t kSceneStateResumePcs[] = {
-            0x00265828u, 0x0026585Cu, 0x00265890u, 0x0026589Cu,
-            0x002658B4u, 0x002658C0u, 0x002658C8u, 0x002658E0u,
-            0x00265910u, 0x0026593Cu, 0x0026594Cu, 0x00265984u,
-            0x002659A0u, 0x002659ACu,
-        };
-        for (uint32_t resumePc : kSceneStateResumePcs)
-        {
-            runtime.replaceFunction(resumePc, sub_00265810_0x265810);
-        }
-installFlowBindings(runtime);
+        installFlowBindings(runtime);
+        installSceneStateBindings(runtime);
         // This SDK installs these address-taken helpers using SetSyscall(0x83/0x5a).
         // Their original bodies implement the same word search and copy services.
         runtime.replaceFunction(0x00111dd0u, [](uint8_t* ram, R5900Context* context, PS2Runtime* host) {

@@ -19,6 +19,11 @@
 !/native/*.cmd
 !/native/*.ps1
 !/native/*.md
+!/native/PS2Recomp.local.patch
+!/native/vendor_additions/
+/native/vendor_additions/*
+!/native/vendor_additions/**/
+!/native/vendor_additions/**/*
 !/tools/
 /tools/*
 !/tools/*.py
@@ -28,3 +33,7 @@
 /tools/ghidra/*
 !/tools/ghidra/*.java
 !/tools/ghidra/*.py
+!/tools/gpu/
+/tools/gpu/*
+!/tools/gpu/*.cpp
+!/tools/gpu/*.cmd

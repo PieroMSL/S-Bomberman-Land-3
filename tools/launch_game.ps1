@@ -74,11 +74,27 @@ try {
     while (!$game.WaitForExit(1000) -and [DateTime]::UtcNow -lt $deadline) {}
     $bounded = !$game.HasExited
     if ($bounded) { $game.Kill(); $game.WaitForExit() }
+    # Refresh the Process snapshot after exit; a missing ExitCode is not an exit code of zero.
+    $game.WaitForExit()
+    $game.Refresh()
     $blocked = [bool](Select-String -LiteralPath $stderr -SimpleMatch '[guest-branch:missing-target]' -Quiet)
     $exitCode = $game.ExitCode
-    [ordered]@{ exit_code=$exitCode; bounded_stop=$bounded; missing_guest_target=$blocked } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $runDirectory 'result.json') -Encoding UTF8
+    $codeAvailable = $null -ne $exitCode
+    $outcome = if ($blocked) { 'missing_guest_target' }
+               elseif ($bounded) { 'time_limit' }
+               elseif (!$codeAvailable) { 'unknown_exit_code' }
+               elseif ($exitCode -eq 0) { 'completed' }
+               else { 'process_error' }
+    [ordered]@{
+        exit_code = $exitCode
+        exit_code_available = $codeAvailable
+        bounded_stop = $bounded
+        missing_guest_target = $blocked
+        outcome = $outcome
+    } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $runDirectory 'result.json') -Encoding UTF8
     if ($blocked) { throw "El juego se detuvo por un destino MIPS pendiente. Registros: $runDirectory" }
-    if ($exitCode -ne 0 -and !$bounded) { throw "El juego termino con error $exitCode. Registros: $runDirectory" }
+    if (!$bounded -and !$codeAvailable) { throw "No se pudo recuperar el codigo de salida del proceso. Registros: $runDirectory" }
+    if (!$bounded -and $exitCode -ne 0) { throw "El juego termino con error $exitCode. Registros: $runDirectory" }
     exit 0
 } catch {
     Write-Host $_.Exception.Message -ForegroundColor Red

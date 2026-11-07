@@ -298,7 +298,11 @@ namespace
                 throw std::invalid_argument("parallel-gs: invalid GIF path or size");
             if (!data || !size)
                 return;
-            const auto start = std::chrono::steady_clock::now();
+            // Clock reads happen twice per GIF packet. Avoid that overhead during normal play;
+            // BL3_GS_PERF=1 preserves exact aggregate timings for diagnostic runs.
+            static const bool measureGif = std::getenv("BL3_GS_PERF") != nullptr;
+            const auto start = measureGif ? std::chrono::steady_clock::now()
+                                          : std::chrono::steady_clock::time_point{};
             // The native runtime submits independently framed DMA buffers. Its CPU
             // decoder starts at a fresh GIFtag for every buffer, including buffers
             // whose final IMAGE tag advertises more qwords than the buffer holds.
@@ -307,8 +311,9 @@ namespace
             gs.get_gif_path(path) = {};
             observeGIF(path, data, size);
             gs.gif_transfer(path, data, size);
-            gifNs += std::chrono::duration_cast<std::chrono::nanoseconds>(
-                         std::chrono::steady_clock::now() - start).count();
+            if (measureGif)
+                gifNs += std::chrono::duration_cast<std::chrono::nanoseconds>(
+                             std::chrono::steady_clock::now() - start).count();
             ++gifPackets;
         }
 

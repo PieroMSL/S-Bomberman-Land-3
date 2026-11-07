@@ -135,7 +135,7 @@ namespace
         uint64_t presents = 0;
         uint64_t gifNs = 0, rawNs = 0, clearNs = 0, scanoutNs = 0;
         uint64_t vsyncNs = 0, fenceWaitNs = 0, cpuCopyNs = 0;
-        uint64_t finishNs = 0, finishes = 0;
+        uint64_t finishNs = 0, finishFlushNs = 0, finishIdleNs = 0, finishes = 0;
         uint64_t gifPackets = 0, rawWrites = 0, clears = 0;
         Vulkan::BufferHandle readbackBuffer;
         // Optional one-frame-delayed readback ring. Each slot retains its own staging
@@ -241,8 +241,12 @@ namespace
         {
             const auto start = std::chrono::steady_clock::now();
             gs.flush();
+            const auto flushed = std::chrono::steady_clock::now();
             vk.device.wait_idle();
+            const auto idleDone = std::chrono::steady_clock::now();
             priv.csr.fetch_or(2);
+            finishFlushNs += std::chrono::duration_cast<std::chrono::nanoseconds>(flushed - start).count();
+            finishIdleNs += std::chrono::duration_cast<std::chrono::nanoseconds>(idleDone - flushed).count();
             finishNs += std::chrono::duration_cast<std::chrono::nanoseconds>(
                             std::chrono::steady_clock::now() - start).count();
             ++finishes;
@@ -313,7 +317,11 @@ namespace
                 throw std::invalid_argument("parallel-gs: invalid GIF path or size");
             if (!data || !size)
                 return;
-            const auto start = std::chrono::steady_clock::now();
+            // Two clock reads per GIF packet are expensive when thousands of
+            // packets are submitted. Preserve them only for diagnostic runs.
+            static const bool measureGif = std::getenv("BL3_GS_PERF") != nullptr;
+            const auto start = measureGif ? std::chrono::steady_clock::now()
+                                          : std::chrono::steady_clock::time_point{};
             // The native runtime submits independently framed DMA buffers. Its CPU
             // decoder starts at a fresh GIFtag for every buffer, including buffers
             // whose final IMAGE tag advertises more qwords than the buffer holds.
@@ -322,8 +330,9 @@ namespace
             gs.get_gif_path(path) = {};
             observeGIF(path, data, size);
             gs.gif_transfer(path, data, size);
-            gifNs += std::chrono::duration_cast<std::chrono::nanoseconds>(
-                         std::chrono::steady_clock::now() - start).count();
+            if (measureGif)
+                gifNs += std::chrono::duration_cast<std::chrono::nanoseconds>(
+                             std::chrono::steady_clock::now() - start).count();
             ++gifPackets;
         }
 
@@ -552,6 +561,8 @@ namespace
                           << " fence_wait_ms=" << fenceWaitNs / 1e6
                           << " cpu_copy_ms=" << cpuCopyNs / 1e6
                           << " finish_n=" << finishes << " finish_ms=" << finishNs / 1e6
+                          << " finish_flush_ms=" << finishFlushNs / 1e6
+                          << " finish_idle_ms=" << finishIdleNs / 1e6
                           << " readbacks=" << readbacks << '\n';
             return frame;
         }

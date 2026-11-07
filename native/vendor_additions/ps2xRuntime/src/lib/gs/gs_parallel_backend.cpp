@@ -238,6 +238,26 @@ namespace
             return false;
         }
 
+        // Experimental: submit a fence on the presentation queue instead of
+        // draining every queue on the device. Cross-queue ordering is not
+        // guaranteed here, so this mode remains opt-in for validation only.
+        void waitForFinish()
+        {
+            static const bool scopedFence = [] {
+                const char *value = std::getenv("BL3_FINISH_FENCE_EXPERIMENT");
+                return value && std::strcmp(value, "1") == 0;
+            }();
+            if (!scopedFence)
+            {
+                vk.device.wait_idle();
+                return;
+            }
+            auto cmd = vk.device.request_command_buffer();
+            Vulkan::Fence fence;
+            vk.device.submit(cmd, &fence);
+            fence->wait();
+        }
+
         bool on_finish(uint64_t) override
         {
             if (perfEnabled())
@@ -245,7 +265,7 @@ namespace
                 const auto start = std::chrono::steady_clock::now();
                 gs.flush();
                 const auto flushed = std::chrono::steady_clock::now();
-                vk.device.wait_idle();
+                waitForFinish();
                 const auto idleDone = std::chrono::steady_clock::now();
                 finishFlushNs += std::chrono::duration_cast<std::chrono::nanoseconds>(flushed - start).count();
                 finishIdleNs += std::chrono::duration_cast<std::chrono::nanoseconds>(idleDone - flushed).count();
@@ -255,7 +275,7 @@ namespace
             else
             {
                 gs.flush();
-                vk.device.wait_idle();
+                waitForFinish();
             }
             priv.csr.fetch_or(2);
             return false;
@@ -432,7 +452,12 @@ namespace
         void Sync(GSSyncReason reason) override
         {
             Lock lock(mutex);
-            if (reason == GSSyncReason::Finish || reason == GSSyncReason::Reset)
+            if (reason == GSSyncReason::Finish)
+            {
+                gs.flush();
+                waitForFinish();
+            }
+            else if (reason == GSSyncReason::Reset)
             {
                 gs.flush();
                 vk.device.wait_idle();

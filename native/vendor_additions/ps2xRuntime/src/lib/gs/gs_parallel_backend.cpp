@@ -17,6 +17,7 @@
 #include <iostream>
 #include <mutex>
 #include <stdexcept>
+#include <utility>
 
 namespace
 {
@@ -137,6 +138,17 @@ namespace
         uint64_t finishNs = 0, finishes = 0;
         uint64_t gifPackets = 0, rawWrites = 0, clears = 0;
         Vulkan::BufferHandle readbackBuffer;
+        // Optional one-frame-delayed readback ring. Each slot retains its own staging
+        // buffer and fence until the transfer is known to be complete.
+        struct ReadbackSlot
+        {
+            Vulkan::BufferHandle buffer;
+            Vulkan::Fence fence;
+            uint32_t width = 0, height = 0, displayFbp = 0;
+            bool pending = false;
+        };
+        std::array<ReadbackSlot, 2> readbackRing{};
+        uint64_t readbackSubmissions = 0;
 
         void observeRegister(uint8_t addr, uint64_t value)
         {
@@ -287,6 +299,8 @@ namespace
             gs.flush();
             vk.device.wait_idle();
             gs.reset_context_state();
+            readbackRing = {};
+            readbackSubmissions = 0;
             bitblt = trxreg = transferBytes = uploadedBytes = uploadTailSize = 0;
             fifoOffset = 16;
             transfer = {};
@@ -456,39 +470,71 @@ namespace
             const auto &image = *scanout.image;
             const uint32_t w = image.get_width(), h = image.get_height();
             const VkDeviceSize bytes = VkDeviceSize(w) * h * 4;
-            if (!readbackBuffer || readbackBuffer->get_create_info().size < bytes)
+            // The experimental ring submits frame N, then reads the completed N-1.
+            // No frame resources are reused until their own fence has been waited.
+            // BL3_PGS_READBACK_RING=1 opts in; the legacy synchronous path remains default.
+            static const bool ringEnabled = std::getenv("BL3_PGS_READBACK_RING") != nullptr;
+            const size_t submitIndex = size_t(++readbackSubmissions & 1u);
+            ReadbackSlot *submitSlot = ringEnabled ? &readbackRing[submitIndex] : nullptr;
+            Vulkan::BufferHandle &destination = ringEnabled ? submitSlot->buffer : readbackBuffer;
+            if (ringEnabled && submitSlot->pending)
+                throw std::logic_error("parallel-gs readback ring slot reused before completion");
+            if (!destination || destination->get_create_info().size < bytes)
             {
                 Vulkan::BufferCreateInfo bi{};
                 bi.size = bytes;
                 bi.domain = Vulkan::BufferDomain::CachedHost;
                 bi.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-                readbackBuffer = vk.device.create_buffer(bi);
+                destination = vk.device.create_buffer(bi);
             }
             auto cmd = vk.device.request_command_buffer();
-            cmd->copy_image_to_buffer(*readbackBuffer, image, 0, {0, 0, 0}, {w, h, 1}, 0, 0,
+            cmd->copy_image_to_buffer(*destination, image, 0, {0, 0, 0}, {w, h, 1}, 0, 0,
                                       {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1});
             cmd->barrier(VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
                          VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT);
             Vulkan::Fence fence;
             vk.device.submit(cmd, &fence);
+            if (ringEnabled)
+            {
+                submitSlot->fence = std::move(fence);
+                submitSlot->width = w;
+                submitSlot->height = h;
+                submitSlot->displayFbp = uint32_t(request.dispfb1 & 511);
+                submitSlot->pending = true;
+                if (readbackSubmissions == 1u)
+                    return {}; // Prime the ring; no completed prior frame yet.
+            }
+
+            ReadbackSlot *readySlot = ringEnabled ? &readbackRing[submitIndex ^ 1u] : nullptr;
+            Vulkan::Fence &readyFence = ringEnabled ? readySlot->fence : fence;
+            Vulkan::BufferHandle &readyBuffer = ringEnabled ? readySlot->buffer : readbackBuffer;
+            if (ringEnabled && !readySlot->pending)
+                throw std::logic_error("parallel-gs readback ring has no pending frame");
             const auto fenceStart = std::chrono::steady_clock::now();
             lock.unlock();
-            fence->wait();
+            readyFence->wait();
             lock.lock();
             fenceWaitNs += std::chrono::duration_cast<std::chrono::nanoseconds>(
                                std::chrono::steady_clock::now() - fenceStart).count();
 
             PresentationFrame frame;
-            frame.width = w;
-            frame.height = h;
+            frame.width = ringEnabled ? readySlot->width : w;
+            frame.height = ringEnabled ? readySlot->height : h;
+            const VkDeviceSize readyBytes = VkDeviceSize(frame.width) * frame.height * 4;
             const auto copyStart = std::chrono::steady_clock::now();
             const auto *mapped = static_cast<const uint8_t *>(
-                vk.device.map_host_buffer(*readbackBuffer, Vulkan::MEMORY_ACCESS_READ_BIT));
-            frame.pixels.assign(mapped, mapped + bytes);
-            vk.device.unmap_host_buffer(*readbackBuffer, Vulkan::MEMORY_ACCESS_READ_BIT);
+                vk.device.map_host_buffer(*readyBuffer, Vulkan::MEMORY_ACCESS_READ_BIT));
+            frame.pixels.assign(mapped, mapped + readyBytes);
+            vk.device.unmap_host_buffer(*readyBuffer, Vulkan::MEMORY_ACCESS_READ_BIT);
+            frame.displayFbp = frame.sourceFbp =
+                ringEnabled ? readySlot->displayFbp : uint32_t(request.dispfb1 & 511);
             cpuCopyNs += std::chrono::duration_cast<std::chrono::nanoseconds>(
                              std::chrono::steady_clock::now() - copyStart).count();
-            frame.displayFbp = frame.sourceFbp = uint32_t(request.dispfb1 & 511);
+            if (ringEnabled)
+            {
+                readySlot->fence = {};
+                readySlot->pending = false;
+            }
             scanoutNs += std::chrono::duration_cast<std::chrono::nanoseconds>(
                             std::chrono::steady_clock::now() - start).count();
             if (presents <= 8u || presents % 10u == 0u)

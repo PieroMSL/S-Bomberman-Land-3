@@ -17,6 +17,7 @@
 #include <iostream>
 #include <mutex>
 #include <stdexcept>
+#include <utility>
 
 namespace
 {
@@ -146,6 +147,7 @@ namespace
             bool pending = false;
         };
         std::array<ReadbackSlot, 2> readbackRing{};
+        uint64_t readbackSubmissions = 0;
 
         void observeRegister(uint8_t addr, uint64_t value)
         {
@@ -296,6 +298,8 @@ namespace
             gs.flush();
             vk.device.wait_idle();
             gs.reset_context_state();
+            readbackRing = {};
+            readbackSubmissions = 0;
             bitblt = trxreg = transferBytes = uploadedBytes = uploadTailSize = 0;
             fifoOffset = 16;
             transfer = {};
@@ -466,7 +470,7 @@ namespace
             // No frame resources are reused until their own fence has been waited.
             // BL3_PGS_READBACK_RING=1 opts in; the legacy synchronous path remains default.
             static const bool ringEnabled = std::getenv("BL3_PGS_READBACK_RING") != nullptr;
-            const size_t submitIndex = size_t(presents & 1u);
+            const size_t submitIndex = size_t(++readbackSubmissions & 1u);
             ReadbackSlot *submitSlot = ringEnabled ? &readbackRing[submitIndex] : nullptr;
             Vulkan::BufferHandle &destination = ringEnabled ? submitSlot->buffer : readbackBuffer;
             if (ringEnabled && submitSlot->pending)
@@ -493,7 +497,7 @@ namespace
                 submitSlot->height = h;
                 submitSlot->displayFbp = uint32_t(request.dispfb1 & 511);
                 submitSlot->pending = true;
-                if (presents == 1u)
+                if (readbackSubmissions == 1u)
                     return {}; // Prime the ring; no completed prior frame yet.
             }
 
@@ -518,7 +522,7 @@ namespace
                 ringEnabled ? readySlot->displayFbp : uint32_t(request.dispfb1 & 511);
             if (ringEnabled)
             {
-                readySlot->fence.reset();
+                readySlot->fence = {};
                 readySlot->pending = false;
             }
             scanoutNs += std::chrono::duration_cast<std::chrono::nanoseconds>(

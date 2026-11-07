@@ -1,4 +1,4 @@
-# Adds a small presentation-FPS / PS2-VSync overlay to the local runtime.
+# Adds a small PS2 progress-rate overlay to the local runtime.
 # Run from the project root after reviewing the draft PR.
 # Does not change the ISO, generated MIPS code, or the default rendering path.
 $ErrorActionPreference = 'Stop'
@@ -38,10 +38,9 @@ $overlay = @'
                 previousSample = now;
                 previousGuestVsync = guestVsync;
             }
-            DrawRectangle(6, 6, 164, 38, Color{0, 0, 0, 155});
-            DrawText(TextFormat("FPS: %d", GetFPS()), 12, 9, 14, Color{110, 225, 160, 255});
-            DrawText(TextFormat("PS2: %.1f VSync/s", guestVsyncPerSecond), 12, 26, 12,
-                     Color{150, 220, 175, 255});
+            DrawRectangle(6, 6, 120, 25, Color{0, 0, 0, 120});
+            DrawText(TextFormat("PS2 FPS: %.1f", guestVsyncPerSecond), 12, 11, 14,
+                     Color{110, 225, 160, 255});
         }
 '@
 $newline = if ($source.Contains("`r`n")) { "`r`n" } else { "`n" }

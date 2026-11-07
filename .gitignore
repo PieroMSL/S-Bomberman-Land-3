@@ -37,3 +37,4 @@
 /tools/gpu/*
 !/tools/gpu/*.cpp
 !/tools/gpu/*.cmd
+/orchestration/installation.json

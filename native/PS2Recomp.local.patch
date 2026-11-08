@@ -3423,7 +3423,7 @@ index f872edd..1d322c8 100644
          vif1_regs.code = cmd;
          vif1_regs.num = num;
          if (irq)
-@@ -399,7 +374,9 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
+@@ -399,7 +378,9 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
          else if (opcode == VIF_FLUSHE || opcode == VIF_FLUSH || opcode == VIF_FLUSHA)
          {
 +            if ((opcode == VIF_FLUSH || opcode == VIF_FLUSHA) && m_gifArbiter)
@@ -3433,7 +3433,7 @@ index f872edd..1d322c8 100644
          else if (opcode == VIF_MSCAL || opcode == VIF_MSCALF)
          {
              uint32_t startPC = (uint32_t)imm * 8u;
-@@ -417,5 +394,7 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
+@@ -417,5 +398,7 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
              vif1_regs.stat ^= (1u << 7); // toggle DBF
  
 +            if (opcode == VIF_MSCALF && m_gifArbiter)
@@ -3470,7 +3470,18 @@ index f872edd..1d322c8 100644
                  if (pendingImageQw != 0u)
                  {
                      m_vif1PendingPath2ImageQwc = pendingImageQw;
-@@ -710,6 +710,29 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
+@@ -548,9 +548,7 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
+             // STCYCL controls write cycles for UNPACK.
+             uint32_t cl = vif1_regs.cycle & 0xFFu;
+             uint32_t wl = (vif1_regs.cycle >> 8) & 0xFFu;
+-            if (cl == 0u)
+-                cl = 1u;
+             if (wl == 0u)
+-                wl = 1u;
++                wl = 256u;
+ 
+             uint32_t sourceVectorCount = writeVectorCount;
+@@ -710,6 +708,29 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
                          handledFormat = false;
                      }
  
@@ -3500,6 +3511,20 @@ index f872edd..1d322c8 100644
                      // Unknown compressed format fallback: preserve legacy raw-copy behavior.
                      if (!handledFormat && decoded && !maskEnable && (vif1_regs.mode == 0u || vif1_regs.mode == 3u))
                      {
+@@ -742,10 +763,10 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
+                             if (handledFormat)
+                             {
+                                 writeVal = decompressed[field];
+-                                if (canAdd && (mode == 1u || mode == 2u))
++                                if (canAdd && (mode == 1u || mode == 2u || mode == 3u))
+                                 {
+-                                    writeVal = writeVal + vif1_regs.row[field];
+-                                    if (mode == 2u)
++                                    writeVal = (mode == 3u) ? writeVal : writeVal + vif1_regs.row[field];
++                                    if (mode == 2u || mode == 3u)
+                                         vif1_regs.row[field] = writeVal;
+                                 }
+                             }
 diff --git a/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp b/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
 index f19e281..721a091 100644
 --- a/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp

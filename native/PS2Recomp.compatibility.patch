@@ -1,0 +1,362 @@
+diff --git a/ps2xRuntime/include/runtime/ps2_memory.h b/ps2xRuntime/include/runtime/ps2_memory.h
+--- a/ps2xRuntime/include/runtime/ps2_memory.h
++++ b/ps2xRuntime/include/runtime/ps2_memory.h
+@@ -407,6 +407,7 @@
+     uint8_t *m_vu1Code = nullptr;
+     uint8_t *m_vu1Data = nullptr;
+     bool m_path3Masked = false;
++    std::vector<uint8_t> m_vif1StreamCarry;
+     uint32_t m_vif1PendingPath2ImageQwc = 0u;
+     bool m_vif1PendingPath2DirectHl = false;
+     std::vector<std::vector<uint8_t>> m_path3MaskedFifo;
+
+diff --git a/ps2xRuntime/src/lib/ps2_memory.cpp b/ps2xRuntime/src/lib/ps2_memory.cpp
+--- a/ps2xRuntime/src/lib/ps2_memory.cpp
++++ b/ps2xRuntime/src/lib/ps2_memory.cpp
+@@ -332,6 +332,7 @@
+     m_codeRegions.clear();
+     m_path3Masked = false;
+     m_path3MaskedFifo.clear();
++    m_vif1StreamCarry.clear();
+     m_vif1PendingPath2ImageQwc = 0u;
+     m_vif1PendingPath2DirectHl = false;
+     resetEeTimers();
+@@ -1347,9 +1348,16 @@
+                 uint32_t chcr = value;
+                 uint32_t mode = (chcr >> 2) & 0x3;
+ 
+-                if (mode == 0 && qwc > 0)
++                if (mode == 0)
+                 {
+-                    enqueueTransfer(madr, qwc);
++                    if (qwc > 0u) enqueueTransfer(madr, qwc);
++                    else
++                    {
++                        PendingTransfer completed{};
++                        if (channelBase == 0x1000A000u) m_pendingGifTransfers.push_back(std::move(completed));
++                        else if (channelBase == 0x10009000u) m_pendingVif1Transfers.push_back(std::move(completed));
++                        else m_pendingVif0Transfers.push_back(std::move(completed));
++                    }
+                     m_ioRegisters[channelBase + 0x10] = madr + qwc * 16u;
+                 }
+                 else if (mode == 1)
+
+diff --git a/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp b/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
+--- a/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
++++ b/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
+@@ -99,7 +99,15 @@
+ {
+     if (sizeBytes == 0u)
+         return;
+-
++    // Preserve command bytes across DMA/FIFO boundaries.
++    std::vector<uint8_t> pending;
++    if (!m_vif1StreamCarry.empty())
++    {
++        pending.swap(m_vif1StreamCarry);
++        pending.insert(pending.end(), data, data + sizeBytes);
++        data = pending.data();
++        sizeBytes = static_cast<uint32_t>(pending.size());
++    }
+     uint32_t pos = 0;
+     while (pos + 4 <= sizeBytes)
+     {
+@@ -306,6 +314,7 @@
+ 
+     while (pos + 4 <= sizeBytes)
+     {
++        const uint32_t commandStart = pos;
+         uint32_t cmd;
+         memcpy(&cmd, data + pos, 4);
+         pos += 4;
+@@ -314,6 +323,31 @@
+         uint16_t imm = cmd & 0xFFFF;
+         uint8_t num = (cmd >> 16) & 0xFF;
+         const bool irq = (cmd & 0x80000000u) != 0u;
++        // Preflight a complete command before any guest-visible side effects.
++        uint64_t needed = 0u;
++        if (opcode == VIF_STMASK) needed = 4u;
++        else if (opcode == VIF_STROW || opcode == VIF_STCOL) needed = 16u;
++        else if (opcode == VIF_MPG) needed = (num == 0u ? 256u : num) * 8u;
++        else if (opcode == VIF_DIRECT || opcode == VIF_DIRECTHL)
++            needed = static_cast<uint64_t>(imm == 0u ? 65536u : imm) * 16u;
++        else if ((opcode & 0x60u) == 0x60u)
++        {
++            const uint32_t vn = (opcode >> 2u) & 3u, vl = opcode & 3u;
++            const uint32_t bits = vl == 0u ? 32u : vl == 1u ? 16u : vl == 2u ? 8u : (vn == 3u ? 4u : 16u);
++            const uint32_t bytesPerVector = ((vn + 1u) * bits + 7u) / 8u;
++            const uint32_t writeCount = num == 0u ? 256u : num;
++            const uint32_t cl = vif1_regs.cycle & 0xFFu;
++            const uint32_t w = (vif1_regs.cycle >> 8u) & 0xFFu;
++            const uint32_t wl = w == 0u ? 256u : w;
++            const uint32_t sourceCount = cl >= wl ? writeCount :
++                  (writeCount / wl) * cl + std::min(writeCount % wl, cl);
++            needed = (static_cast<uint64_t>(sourceCount) * bytesPerVector + 3u) & ~3ull;
++        }
++        if (needed > sizeBytes - pos)
++        {
++            pos = commandStart;
++            break;
++        }
+ 
+         // Track most-recent command for VIFn_CODE emulation.
+         static unsigned nativeVifTraces = 0;
+@@ -470,50 +504,10 @@
+         }
+         else if (opcode == VIF_DIRECT || opcode == VIF_DIRECTHL)
+         {
+-            uint32_t qwCount = imm;
+-            if (qwCount == 0)
+-                qwCount = 65536;
+-            const uint32_t availableQw = (sizeBytes - pos) / 16u;
+-            const bool truncated = qwCount > availableQw;
+-            if (qwCount > availableQw)
+-                qwCount = availableQw;
+-
+-            if (qwCount > 0)
+-            {
+-                const bool directHl = (opcode == VIF_DIRECTHL);
+-                uint32_t consumedImageQw = 0;
+-                if (m_vif1PendingPath2ImageQwc != 0u)
+-                {
+-                    // GIF IMAGE continues inside the next DIRECT payload, never in VIF commands/tag data.
+-                    consumedImageQw = std::min(qwCount, m_vif1PendingPath2ImageQwc);
+-                    std::vector<uint8_t> imagePacket(16u + consumedImageQw * 16u, 0u);
+-                    const uint64_t imageTag = static_cast<uint64_t>(consumedImageQw & 0x7fffu) |
+-                        ((consumedImageQw == m_vif1PendingPath2ImageQwc) ? (1ull << 15) : 0ull) |
+-                        (static_cast<uint64_t>(kGifFmtImage) << 58);
+-                    std::memcpy(imagePacket.data(), &imageTag, sizeof(imageTag));
+-                    std::memcpy(imagePacket.data() + 16, data + pos, consumedImageQw * 16u);
+-                    submitGifPacket(GifPathId::Path2, imagePacket.data(), static_cast<uint32_t>(imagePacket.size()), true, directHl);
+-                    m_vif1PendingPath2ImageQwc -= consumedImageQw;
+-                }
+-                const uint32_t remainingQw = qwCount - consumedImageQw;
+-                if (remainingQw != 0u)
+-                    submitGifPacket(GifPathId::Path2, data + pos + consumedImageQw * 16u, remainingQw * 16u, true, directHl);
+-
+-                const uint32_t pendingImageQw = remainingQw ?
+-                    pendingGifImageQwc(data + pos + consumedImageQw * 16u, remainingQw * 16u) : 0u;
+-                if (pendingImageQw != 0u)
+-                {
+-                    m_vif1PendingPath2ImageQwc = pendingImageQw;
+-                    m_vif1PendingPath2DirectHl = directHl;
+-                }
+-            }
+-
+-            pos += qwCount * 16;
+-            if (truncated)
+-            {
+-                pos = sizeBytes;
+-                break;
+-            }
++            const uint32_t qwc = imm == 0u ? 65536u : imm;
++            // GIF PATH2 assembles tags and IMAGE payloads across DIRECT commands.
++            submitGifPacket(GifPathId::Path2, data + pos, qwc * 16u, true, opcode == VIF_DIRECTHL);
++            pos += qwc * 16u;
+             continue;
+         }
+         else if ((opcode & 0x60) == 0x60)
+@@ -801,4 +795,6 @@
+             continue;
+         }
+     }
++    if (pos < sizeBytes)
++        m_vif1StreamCarry.assign(data + pos, data + sizeBytes);
+ }
+
+diff --git a/ps2xRuntime/include/runtime/gs/ps2_gif_arbiter.h b/ps2xRuntime/include/runtime/gs/ps2_gif_arbiter.h
+--- a/ps2xRuntime/include/runtime/gs/ps2_gif_arbiter.h
++++ b/ps2xRuntime/include/runtime/gs/ps2_gif_arbiter.h
+@@ -1,6 +1,7 @@
+ #ifndef PS2_GIF_ARBITER_H
+ #define PS2_GIF_ARBITER_H
+ 
++#include <array>
+ #include <cstdint>
+ #include <functional>
+ #include <utility>
+@@ -41,6 +42,8 @@
+ private:
+     ProcessPacketFn m_processFn;
+     std::vector<GifArbiterPacket> m_queue;
++    std::array<std::vector<uint8_t>, 3> m_pathCarry{};
++    std::array<bool, 3> m_pathDirectHl{};
+ 
+     static bool isImagePacket(const uint8_t *data, uint32_t sizeBytes);
+     static uint8_t pathPriority(GifPathId id);
+
+diff --git a/ps2xRuntime/src/lib/gs/ps2_gif_arbiter.cpp b/ps2xRuntime/src/lib/gs/ps2_gif_arbiter.cpp
+--- a/ps2xRuntime/src/lib/gs/ps2_gif_arbiter.cpp
++++ b/ps2xRuntime/src/lib/gs/ps2_gif_arbiter.cpp
+@@ -1,6 +1,7 @@
+ #include "runtime/gs/ps2_gif_arbiter.h"
+ #include <algorithm>
+ #include <cstring>
++#include <stdexcept>
+ 
+ GifArbiter::GifArbiter(ProcessPacketFn processFn)
+     : m_processFn(std::move(processFn))
+@@ -21,16 +22,39 @@
+ 
+ void GifArbiter::submit(GifPathId pathId, const uint8_t *data, uint32_t sizeBytes, bool path2DirectHl)
+ {
+-    if (!data || sizeBytes < 16 || !m_processFn)
+-        return;
+-
+-    GifArbiterPacket pkt;
+-    pkt.pathId = pathId;
+-    pkt.path2DirectHl = (pathId == GifPathId::Path2) && path2DirectHl;
+-    pkt.path3Image = (pathId == GifPathId::Path3) && isImagePacket(data, sizeBytes);
+-    pkt.data.resize(sizeBytes);
+-    std::memcpy(pkt.data.data(), data, sizeBytes);
+-    m_queue.push_back(std::move(pkt));
++    if (!data || sizeBytes == 0u || !m_processFn) return;
++    const uint32_t path = static_cast<uint32_t>(pathId);
++    if (path < 1u || path > 3u) return;
++    const size_t index = path - 1u;
++    auto &carry = m_pathCarry[index];
++    if (carry.empty()) m_pathDirectHl[index] = pathId == GifPathId::Path2 && path2DirectHl;
++    constexpr size_t maxPacket = 16u * 1024u * 1024u;
++    if (carry.size() + sizeBytes > maxPacket)
++        throw std::runtime_error("GIF packet exceeds maximum tag payload");
++    carry.insert(carry.end(), data, data + sizeBytes);
++    size_t pos = 0;
++    while (carry.size() - pos >= 16u)
++    {
++        uint64_t tag = 0u;
++        std::memcpy(&tag, carry.data() + pos, sizeof(tag));
++        const uint64_t count = tag & 0x7FFFu, format = (tag >> 58u) & 3u;
++        uint64_t regs = (tag >> 60u) & 15u;
++        if (regs == 0u) regs = 16u;
++        const uint64_t qwc = format == 0u ? count * regs :
++                             format == 1u ? (count * regs + 1u) / 2u : count;
++        const uint64_t bytes = (qwc + 1u) * 16u;
++        if (bytes > carry.size() - pos) break;
++        GifArbiterPacket pkt;
++        pkt.pathId = pathId;
++        pkt.path2DirectHl = m_pathDirectHl[index];
++        pkt.path3Image = pathId == GifPathId::Path3 && (format == 2u || format == 3u);
++        pkt.data.assign(carry.begin() + static_cast<std::ptrdiff_t>(pos),
++                        carry.begin() + static_cast<std::ptrdiff_t>(pos + bytes));
++        m_queue.push_back(std::move(pkt));
++        pos += static_cast<size_t>(bytes);
++    }
++    if (pos) carry.erase(carry.begin(), carry.begin() + static_cast<std::ptrdiff_t>(pos));
++    if (carry.empty()) m_pathDirectHl[index] = false;
+ }
+ 
+ void GifArbiter::drain()
+
+diff --git a/ps2xRuntime/include/runtime/ps2_vu1.h b/ps2xRuntime/include/runtime/ps2_vu1.h
+--- a/ps2xRuntime/include/runtime/ps2_vu1.h
++++ b/ps2xRuntime/include/runtime/ps2_vu1.h
+@@ -59,6 +59,10 @@
+                 GS &gs, PS2Memory *memory = nullptr,
+                 uint32_t top = 0, uint32_t itop = 0, uint32_t maxCycles = 65536);
+ 
++    bool isRunning() const { return m_running; }
++    void continueSlice(uint8_t *code, uint32_t codeSize,
++                       uint8_t *data, uint32_t dataSize,
++                       GS &gs, PS2Memory *memory, uint32_t maxCycles = 65536);
+     VU1State &state() { return m_state; }
+     const VU1State &state() const { return m_state; }
+ 
+@@ -237,6 +241,7 @@
+     GS *m_activeGs = nullptr;
+     PS2Memory *m_activeMemory = nullptr;
+     bool m_stopRequested = false;
++    bool m_running = false;
+     bool m_pendingHaltD = false;
+     bool m_pendingHaltT = false;
+ 
+
+diff --git a/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp b/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
+--- a/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
++++ b/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
+@@ -99,6 +99,7 @@
+     m_state.r = 0x3F800000u;
+     m_cycle = 0;
+     resetScheduler();
++    m_running = false;
+ }
+ 
+ float VU1Interpreter::broadcast(const float *vf, uint8_t bc)
+@@ -1591,6 +1592,7 @@
+                              uint32_t maxCycles)
+ {
+     resetScheduler();
++    m_running = true;
+     m_state.pc = startPC & microAddressMask();
+     m_state.ebit = false;
+     m_state.haltAfterDelaySlot = false;
+@@ -1613,6 +1615,7 @@
+                             GS &gs, PS2Memory *memory,
+                             uint32_t top, uint32_t itop, uint32_t maxCycles)
+ {
++    m_running = true;
+     m_state.top = top;
+     m_state.itop = itop;
+     m_state.stoppedByD = false;
+@@ -1620,6 +1623,13 @@
+     run(vuCode, codeSize, vuData, dataSize, gs, memory, maxCycles);
+ }
+ 
++void VU1Interpreter::continueSlice(uint8_t *code, uint32_t codeSize,
++                                   uint8_t *data, uint32_t dataSize,
++                                   GS &gs, PS2Memory *memory, uint32_t maxCycles)
++{
++    if (m_running) run(code, codeSize, data, dataSize, gs, memory, maxCycles);
++}
++
+ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
+                          uint8_t *vuData, uint32_t dataSize,
+                          GS &gs, PS2Memory *memory, uint32_t maxCycles)
+@@ -1832,6 +1842,7 @@
+         m_pendingHaltD = false;
+         m_pendingHaltT = false;
+     }
++    if (programEnded || m_stopRequested || m_state.pc + 8u > codeSize) m_running = false;
+     m_state.cycles = m_cycle;
+     if (useVuRounding && previousRoundingMode != -1)
+         std::fesetround(previousRoundingMode);
+
+diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -722,6 +722,17 @@
+                                      m_vu1.execute(m_memory.getVU1Code(), PS2_VU1_CODE_SIZE,
+                                                    m_memory.getVU1Data(), PS2_VU1_DATA_SIZE,
+                                                    m_gs, &m_memory, startPC, top, itop, 65536);
++                                     const uint64_t dispatchStart = m_vu1.state().cycles;
++                                     while (m_vu1.isRunning())
++                                     {
++                                         const uint64_t previous = m_vu1.state().cycles;
++                                         m_vu1.continueSlice(m_memory.getVU1Code(), PS2_VU1_CODE_SIZE,
++                                                             m_memory.getVU1Data(), PS2_VU1_DATA_SIZE,
++                                                             m_gs, &m_memory, 65536);
++                                         if (m_vu1.state().cycles <= previous ||
++                                             m_vu1.state().cycles - dispatchStart > (1ull << 24u))
++                                             throw std::runtime_error("VU1 did not terminate");
++                                     }
+                                      if (std::getenv("BL3_TRACE")) {
+                                          static unsigned samples = 0;
+                                          if (samples++ < 4u || samples % 256u == 0u) std::fprintf(stderr, "[vu1-result] cycles=%llu pc=0x%x ebit=%d stopped-d=%d stopped-t=%d\n", static_cast<unsigned long long>(m_vu1.state().cycles-beforeVuCycles), m_vu1.state().pc, m_vu1.state().ebit, m_vu1.state().stoppedByD, m_vu1.state().stoppedByT);
+@@ -744,6 +755,17 @@
+                                      m_vu1.resume(m_memory.getVU1Code(), PS2_VU1_CODE_SIZE,
+                                                   m_memory.getVU1Data(), PS2_VU1_DATA_SIZE,
+                                                   m_gs, &m_memory, top, itop, 65536);
++                                     const uint64_t dispatchStart = m_vu1.state().cycles;
++                                     while (m_vu1.isRunning())
++                                     {
++                                         const uint64_t previous = m_vu1.state().cycles;
++                                         m_vu1.continueSlice(m_memory.getVU1Code(), PS2_VU1_CODE_SIZE,
++                                                             m_memory.getVU1Data(), PS2_VU1_DATA_SIZE,
++                                                             m_gs, &m_memory, 65536);
++                                         if (m_vu1.state().cycles <= previous ||
++                                             m_vu1.state().cycles - dispatchStart > (1ull << 24u))
++                                             throw std::runtime_error("VU1 did not terminate");
++                                     }
+                                      cpuContext->vu0_vpu_stat =
+                                          (cpuContext->vu0_vpu_stat & ~0x0600u) |
+                                          (m_vu1.state().stoppedByD ? 0x0200u : 0u) |
+

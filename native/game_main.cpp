@@ -9,7 +9,14 @@
 #include <fstream>
 #include <cctype>
 #include <thread>
+#include <process.h>
+#include <cstring>
+#include <string>
+#include <vector>
 #include "Stubs/Pad.h"
+
+// Hot wrappers check diagnostics flags; the environment is fixed at startup, so read each one once.
+#define BL3_CACHED_ENV(name) ([]() -> const char * { static const char *const cachedValue = std::getenv(name); return cachedValue; }())
 
 // Diagnostic input uses the existing PAD override; normal launches retain physical input.
 static std::jthread startDiagnosticInput() {
@@ -51,12 +58,156 @@ static constexpr FlowBinding flowBindings[] = {
 #include "flow_bindings.inc"
 #undef BL3_FLOW
 };
+// New attraction fragments overlap existing story functions. Their internal
+// branches can leave the fragment without a dispatcher entry (e.g. 18b15c
+// resumes into a fragment that exits at 18b180 or 18b250). Keep native
+// continuations in these bodies, while still adding missing entry points.
+static bool preserveStoryResume(uint32_t pc) {
+    return (pc >= 0x18b080u && pc < 0x18b2c8u) ||
+           (pc >= 0x18ede0u && pc < 0x18ee60u) ||
+           (pc >= 0x1958b0u && pc < 0x195940u) ||
+           (pc >= 0x195980u && pc < 0x195a44u) ||
+           (pc >= 0x195c90u && pc < 0x195cc8u) ||
+           (pc >= 0x1966d0u && pc < 0x196734u) ||
+           (pc >= 0x197050u && pc < 0x1970c8u) ||
+           (pc >= 0x1978a0u && pc < 0x1979f8u) ||
+           (pc >= 0x197a00u && pc < 0x197b68u) ||
+           (pc >= 0x197b70u && pc < 0x197c30u);
+}
+
 static void installFlowBindings(PS2Runtime& runtime) {
-    for (const auto& binding : flowBindings)
+    for (const auto& binding : flowBindings) {
+        if (preserveStoryResume(binding.address) && runtime.hasFunction(binding.address))
+            continue;
         runtime.replaceFunction(binding.address, binding.function);
+    }
+}
+
+// SLPM_626.43, 20e710..20e730. The return delay slot stores the new
+// 16-bit state, but v1 retains the full ADDIU result on rollover.
+static void attractionReturn(uint8_t* rdram, R5900Context* ctx, PS2Runtime* runtime) {
+    SET_GPR_S32(ctx, 1, 0x3a0000);
+    WRITE16(0x3a12f6u, 0);
+    const uint32_t next = READ16(0x3a12f4u) + 1u;
+    SET_GPR_S32(ctx, 3, static_cast<int32_t>(next));
+    WRITE16(0x3a12f4u, static_cast<uint16_t>(next));
+    ctx->pc = GPR_U32(ctx, 31);
+}
+
+// KART has two adjacent tail calls. The generated 3f3980 entry sets a0
+// to one and returns before reaching the story entry at 3f3990 (a0 = 0).
+extern const uint32_t bank_KART_g_ps2RecompiledFunctionTableBase;
+extern const uint32_t bank_KART_g_ps2RecompiledFunctionTableEnd;
+extern PS2Runtime::RecompiledFunction bank_KART_g_ps2RecompiledFunctionTable[];
+static void kartFromStory(uint8_t*, R5900Context* ctx, PS2Runtime*) {
+    SET_GPR_U64(ctx, 4, 0);
+    ctx->pc = 0x3f38e0u;
+}
+
+static auto& kartSlot(uint32_t pc) {
+    if (pc < bank_KART_g_ps2RecompiledFunctionTableBase ||
+        pc >= bank_KART_g_ps2RecompiledFunctionTableEnd || (pc & 3u))
+        throw std::runtime_error("Invalid KART entry");
+    return bank_KART_g_ps2RecompiledFunctionTable[(pc - bank_KART_g_ps2RecompiledFunctionTableBase) / 4];
+}
+
+// KART's resource switches jump into uncompiled LUI/B/ORI triples.
+// Read the two immediates from the active overlay, then resume at JR ra.
+static void kartResourceCase(uint8_t* rdram, R5900Context* ctx, PS2Runtime* runtime) {
+    const uint32_t pc = ctx->pc;
+    const uint32_t hi = READ32(pc);
+    const uint32_t branch = READ32(pc + 4u);
+    const uint32_t lo = READ32(pc + 8u);
+    if ((hi >> 16) != 0x3c02u || (branch >> 16) != 0x1000u || (lo >> 16) != 0x3442u)
+        throw std::runtime_error("Unexpected KART resource case");
+    SET_GPR_S32(ctx, 2, static_cast<int32_t>((hi << 16) | (lo & 0xffffu)));
+    ctx->pc = pc + 8u + (branch & 0xffffu) * 4u;
+}
+
+static void installKartResourceCases() {
+    struct Cases { uint32_t first, fallback; };
+    for (const auto& range : {
+        Cases{0x3b9758u, 0x3b98ccu}, Cases{0x3b9908u, 0x3b9a7cu},
+        Cases{0x3b9ab8u, 0x3b9c98u}, Cases{0x3b9d38u, 0x3b9e28u},
+        Cases{0x3b9f58u, 0x3ba048u}, Cases{0x3d8568u, 0x3d85f8u},
+        Cases{0x3d86e8u, 0x3d879cu}, Cases{0x3dfb08u, 0x3dfb80u}}) {
+        for (uint32_t pc = range.first; pc < range.fallback; pc += 12u)
+            if (!kartSlot(pc)) kartSlot(pc) = kartResourceCase;
+        if (!kartSlot(range.fallback))
+            kartSlot(range.fallback) = [](uint8_t*, R5900Context* ctx, PS2Runtime*) {
+                SET_GPR_S32(ctx, 2, -1);
+                ctx->pc += 4u;
+            };
+    }
+}
+
+extern const uint32_t bank_MINIGAME_g_ps2RecompiledFunctionTableBase;
+extern const uint32_t bank_MINIGAME_g_ps2RecompiledFunctionTableEnd;
+extern PS2Runtime::RecompiledFunction bank_MINIGAME_g_ps2RecompiledFunctionTable[];
+
+// The timer queue (137660 -> 140098) calls the second of two adjacent
+// tail calls. Unlike the first, it loads f12 from the event payload.
+static void minigameTimer(uint8_t* rdram, R5900Context* ctx, PS2Runtime* runtime) {
+    const uint32_t bits = READ32(GPR_U32(ctx, 4));
+    std::memcpy(&ctx->f[12], &bits, sizeof(bits));
+    SET_GPR_S32(ctx, 4, (ctx->pc == 0x4519f0u ? 20 : 19));
+    ctx->pc = 0x3f74c0u;
+}
+
+static void installMinigameTimers() {
+    for (uint32_t pc : {0x406080u, 0x4519f0u}) {
+        if (pc < bank_MINIGAME_g_ps2RecompiledFunctionTableBase ||
+            pc >= bank_MINIGAME_g_ps2RecompiledFunctionTableEnd)
+            throw std::runtime_error("Invalid MINIGAME timer address");
+        auto& slot = bank_MINIGAME_g_ps2RecompiledFunctionTable[
+            (pc - bank_MINIGAME_g_ps2RecompiledFunctionTableBase) / 4];
+        if (!slot) slot = minigameTimer;
+    }
+}
+
+// In BOMHOUSE these aligned LUI/J/ADDIU callbacks follow an earlier
+// return in the same generated body. Only install them in that overlay.
+extern const uint32_t bank_BOMHOUSE_g_ps2RecompiledFunctionTableBase;
+extern const uint32_t bank_BOMHOUSE_g_ps2RecompiledFunctionTableEnd;
+extern PS2Runtime::RecompiledFunction bank_BOMHOUSE_g_ps2RecompiledFunctionTable[];
+
+struct HouseCallback { uint32_t pc, next, setter; };
+static constexpr HouseCallback houseCallbacks[] = {
+    {0x3c5580u, 0x3c5570u, 0x1499f0u},
+    {0x3c7ca0u, 0x3c7c90u, 0x1499e0u},
+    {0x3e2f80u, 0x3e2c30u, 0x1499f0u},
+    {0x3e2f90u, 0x3e2f80u, 0x1499f0u},
+};
+
+static void houseTransition(uint8_t*, R5900Context* ctx, PS2Runtime*) {
+    for (const auto& step : houseCallbacks) {
+        if (ctx->pc != step.pc) continue;
+        SET_GPR_S32(ctx, 4, static_cast<int32_t>(step.next));
+        ctx->pc = step.setter;  // tail call, preserve caller's ra
+        return;
+    }
+    throw std::runtime_error("Unexpected BOMHOUSE callback");
+}
+
+static void installHouseCallbacks() {
+    for (const auto& step : houseCallbacks) {
+        if (step.pc < bank_BOMHOUSE_g_ps2RecompiledFunctionTableBase ||
+            step.pc >= bank_BOMHOUSE_g_ps2RecompiledFunctionTableEnd)
+            throw std::runtime_error("BOMHOUSE callback outside code bank");
+        auto& slot = bank_BOMHOUSE_g_ps2RecompiledFunctionTable[
+            (step.pc - bank_BOMHOUSE_g_ps2RecompiledFunctionTableBase) / 4];
+        if (!slot) slot = houseTransition;
+    }
 }
 
 static void installSceneStateBindings(PS2Runtime& runtime) {
+    installHouseCallbacks();
+    installMinigameTimers();
+    installKartResourceCases();
+    if (!runtime.hasFunction(0x20e710u))
+        runtime.replaceFunction(0x20e710u, attractionReturn);
+    if (!kartSlot(0x3f3990u)) kartSlot(0x3f3990u) = kartFromStory;
+
     // Preserve the complete original body and every scheduler resume address.
     for (uint32_t pc : {0x265810u, 0x265828u, 0x26585cu, 0x265890u,
                        0x26589cu, 0x2658b4u, 0x2658c0u, 0x2658c8u,
@@ -68,13 +219,13 @@ static void installSceneStateBindings(PS2Runtime& runtime) {
 void FUN_00140060_0x140060(uint8_t*, R5900Context*, PS2Runtime*);
 void FUN_001400d0_0x1400d0(uint8_t*, R5900Context*, PS2Runtime*);
 static void traceCallbackInit(uint8_t* ram, R5900Context* context, PS2Runtime* host) {
-    if (std::getenv("BL3_TRACE") && GPR_U32(context, 4) == 0x36f15cu)
+    if (BL3_CACHED_ENV("BL3_TRACE") && GPR_U32(context, 4) == 0x36f15cu)
         std::cerr << "[native:callback-init] buffer=0x" << std::hex << GPR_U32(context, 5)
                   << " count=" << GPR_U32(context, 6) << " caller=0x" << GPR_U32(context, 31) << std::dec << '\n';
     FUN_001400d0_0x1400d0(ram, context, host);
 }
 static void traceCallbackList(uint8_t* ram, R5900Context* context, PS2Runtime* host) {
-    if (std::getenv("BL3_TRACE")) {
+    if (BL3_CACHED_ENV("BL3_TRACE")) {
         const uint32_t object = GPR_U32(context, 4), slot = GPR_U32(context, 5) & 0xffffu;
         uint32_t base = 0, head = 0;
         std::memcpy(&base, getMemPtr(ram, object), 4);
@@ -83,7 +234,7 @@ static void traceCallbackList(uint8_t* ram, R5900Context* context, PS2Runtime* h
             std::cerr << "[native:callbacks] object=0x" << std::hex << object << " base=0x" << base
                       << " head=0x" << head << std::dec << " slot=" << slot << '\n';
         if (head && ((head & 3) || head < 0x100000u || head >= PS2_RAM_SIZE))
-            if (const char* path = std::getenv("BL3_EVENT_DUMP")) {
+            if (const char* path = ([] { static const char *cached = std::getenv("BL3_EVENT_DUMP"); return cached; }())) {
                 std::ofstream dump(path, std::ios::binary);
                 dump.write(reinterpret_cast<const char*>(ram), PS2_RAM_SIZE);
             }
@@ -96,7 +247,7 @@ static void sdkService(uint8_t* ram, R5900Context* context, PS2Runtime* host) {
     context->pc = GPR_U32(context, 31);
     Service(ram, context, host);
     if constexpr (Service == ps2_stubs::sceMcGetInfo || Service == ps2_stubs::sceMcSync || Service == ps2_stubs::sceMcGetDir) {
-        if (std::getenv("BL3_TRACE")) {
+        if (BL3_CACHED_ENV("BL3_TRACE")) {
             static unsigned calls = 0;
             if (calls++ < 16u || calls % 256u == 0u)
                 std::fprintf(stderr, "[mc-transition] service=%s return=%d a0=0x%x a1=0x%x a2=0x%x\n",
@@ -130,7 +281,7 @@ static void registerRpc(uint8_t* ram, R5900Context* context, PS2Runtime* host) {
     }
     ps2_stubs::sceSifRegisterRpc(ram, &call, host);
     SET_GPR_U32(context, 2, GPR_U32(callContext, 2));
-    if (std::getenv("BL3_RPC_AUDIT"))
+    if (BL3_CACHED_ENV("BL3_RPC_AUDIT"))
         std::cerr << "[rpc-audit] registered sid=0x" << std::hex << GPR_U32(context, 5)
                   << " handler=0x" << GPR_U32(context, 6) << std::dec << '\n';
     context->pc = GPR_U32(context, 31);
@@ -222,6 +373,33 @@ static int testInterruptMask() {
         if (!runtime.hasFunction(entry)) throw std::runtime_error("Original startup worker/callback/fragment entry is not registered");
     std::vector<uint8_t> ram(PS2_RAM_SIZE);
     R5900Context context{};
+    for (uint32_t pc : {0x18b0f4u, 0x18b104u, 0x18b138u, 0x18b148u, 0x18b15cu})
+        if (runtime.lookupFunction(pc) != runtime.lookupFunction(0x18b080u))
+            throw std::runtime_error("Story resume redirected to a partial function");
+    {
+        R5900Context test{};
+        SET_GPR_U32((&test), 31, 0x123450u);
+        SET_GPR_U32((&test), 4, 1u);
+        test.pc = 0x3f3990u;
+        if (!kartSlot(test.pc) || !kartSlot(0x3f38e0u) || !kartSlot(0x4140c0u))
+            throw std::runtime_error("KART callback missing");
+        kartSlot(test.pc)(ram.data(), &test, &runtime);
+        if (test.pc != 0x3f38e0u || GPR_U64((&test), 4) || GPR_U32((&test), 31) != 0x123450u)
+            throw std::runtime_error("KART story entry failed");
+        constexpr uint32_t firstCase[] = {0x3c02001au, 0x1000001du, 0x344241b3u};
+        test.pc = 0x3dfb08u;
+        std::memcpy(ram.data() + test.pc, firstCase, sizeof(firstCase));
+        kartSlot(test.pc)(ram.data(), &test, &runtime);
+        if (test.pc != 0x3dfb84u || !kartSlot(test.pc) || GPR_U32((&test), 2) != 0x1a41b3u)
+            throw std::runtime_error("KART resource switch failed");
+        test.pc = 0x20e710u;
+        std::memset(ram.data() + 0x3a12f4u, 0xff, 4);
+        runtime.lookupFunction(test.pc)(ram.data(), &test, &runtime);
+        uint32_t state;
+        std::memcpy(&state, ram.data() + 0x3a12f4u, 4);
+        if (state || GPR_U32((&test), 3) != 0x10000u || test.pc != 0x123450u)
+            throw std::runtime_error("Attraction return failed");
+    }
     auto& scheduler = runtime.eeScheduler();
     scheduler.bindMainContextForSyscall(context, ram.data());
     for (bool dmac : {false, true}) {
@@ -375,9 +553,172 @@ static int testInterruptMask() {
     return 0;
 }
 
+
+// LoadExecPS2(path, argc, argv) replaces the running program. The host equivalent is to stop
+// this runtime and start the executable again on the named ELF; SetupThread hands the new
+// program argv[0]=path followed by the caller's arguments, as the PS2 kernel does.
+static std::vector<std::string> pendingExec;
+
+static std::string guestString(uint8_t* ram, uint32_t address) {
+    std::string text;
+    for (uint32_t i = 0; address && i < 256; ++i) {
+        const uint8_t* c = getMemPtr(ram, address + i);
+        if (!c || !*c) break;
+        text.push_back(static_cast<char>(*c));
+    }
+    return text;
+}
+
+static void loadExecProgram(uint8_t* ram, R5900Context* context, PS2Runtime* host) {
+    const std::string path = guestString(ram, GPR_U32(context, 4));
+    const int32_t argc = static_cast<int32_t>(GPR_U32(context, 5));
+    const uint32_t argv = GPR_U32(context, 6);
+    pendingExec = {path};
+    for (int32_t i = 0; i < argc && i < 15; ++i) {
+        const uint8_t* slot = getMemPtr(ram, argv + static_cast<uint32_t>(i) * 4u);
+        uint32_t pointer = 0;
+        if (slot) std::memcpy(&pointer, slot, 4);
+        pendingExec.push_back(guestString(ram, pointer));
+    }
+    std::cerr << "[native:loadexec] path=" << path << " argc=" << argc;
+    for (size_t i = 1; i < pendingExec.size(); ++i) std::cerr << " \"" << pendingExec[i] << '"';
+    std::cerr << std::endl;
+    context->pc = GPR_U32(context, 31);
+    host->requestStop();
+}
+
+static std::wstring quotedArgument(const std::wstring& value) {
+    return L"\"" + value + L"\"";
+}
+
+// Starts the program LoadExecPS2 named and returns its exit code, or -1 if it cannot start.
+static int runPendingExec(const std::filesystem::path& executable, const std::filesystem::path& elf,
+                          const std::filesystem::path& disc) {
+    std::string name = pendingExec.front();
+    if (const auto slash = name.find_last_of("\\/:"); slash != std::string::npos) name = name.substr(slash + 1);
+    if (const auto version = name.find(';'); version != std::string::npos) name.resize(version);
+    const auto target = elf.parent_path() / name;
+    if (name.empty() || !std::filesystem::is_regular_file(target)) {
+        std::cerr << "[native:loadexec] program not found: " << target << '\n';
+        return -1;
+    }
+    std::vector<std::wstring> owned = {quotedArgument(executable.wstring()), quotedArgument(target.wstring()),
+                                       quotedArgument(disc.wstring())};
+    for (const auto& argument : pendingExec)
+        owned.push_back(quotedArgument(std::filesystem::path(argument).wstring()));
+    std::vector<const wchar_t*> arguments;
+    for (const auto& argument : owned) arguments.push_back(argument.c_str());
+    arguments.push_back(nullptr);
+    std::cerr << "[native:loadexec] starting " << target << std::endl;
+    std::cout.flush();
+    const intptr_t code = _wspawnv(_P_WAIT, executable.wstring().c_str(), arguments.data());
+    return code < 0 ? -1 : static_cast<int>(code);
+}
+
 // Development builds pass the extracted game's ELF; packaged builds use data/ beside the executable.
+bool resolveGameCode(const uint8_t*, uint32_t, PS2Runtime::RecompiledFunction&);
+
+static int testHouseCallbacks(const char* path) {
+    auto host = std::make_unique<PS2Runtime>();
+    std::vector<uint8_t> ram(PS2_RAM_SIZE);
+    std::ifstream input(path, std::ios::binary);
+    if (!input.read(reinterpret_cast<char*>(ram.data() + 0x3b8180u), 234112))
+        throw std::runtime_error("Cannot load BOMHOUSE.BIN");
+    installHouseCallbacks();
+    auto word = [&](uint32_t pc) {
+        uint32_t value;
+        std::memcpy(&value, ram.data() + pc, sizeof(value));
+        return value;
+    };
+    constexpr uint32_t root = 0xa50000u, object = 0xa571c0u, gp = 0x33fef0u;
+    std::memcpy(ram.data() + gp - 0x6348u, &root, 4);
+    std::memcpy(ram.data() + root + 0x20u, &object, 4);
+    for (const auto& step : houseCallbacks) {
+        const uint32_t expected[] = {0x3c040000u | ((step.next + 0x8000u) >> 16),
+            0x08000000u | (step.setter >> 2), 0x24840000u | (step.next & 0xffffu)};
+        if (std::memcmp(ram.data() + step.pc, expected, sizeof(expected)))
+            throw std::runtime_error("Unexpected BOMHOUSE instructions");
+        PS2Runtime::RecompiledFunction fn = nullptr, next = nullptr;
+        if (!resolveGameCode(ram.data(), step.pc, fn) || !fn ||
+            !resolveGameCode(ram.data(), step.next, next) || !next)
+            throw std::runtime_error("Unregistered BOMHOUSE callback");
+        R5900Context context{};
+        auto* ctx = &context;
+        ctx->pc = step.pc;
+        SET_GPR_U32(ctx, 28, gp);
+        SET_GPR_U32(ctx, 31, 0x14979cu);
+        ram[object + 0x2d] = 0;
+        fn(ram.data(), ctx, host.get());
+        if (ctx->pc != step.setter) throw std::runtime_error("Invalid BOMHOUSE tail call");
+        host->lookupFunction(ctx->pc)(ram.data(), ctx, host.get());
+        if (ctx->pc != 0x14979cu || word(object + 0x18) != step.next ||
+            ram[object + 0x2d] != (step.setter == 0x1499f0u))
+            throw std::runtime_error("Invalid BOMHOUSE transition");
+    }
+    std::cout << "BOMHOUSE: 4 original callback and return checks passed.\n";
+    return 0;
+}
+
+// Exercise the actual compiled switches against the original overlay and its
+// RAM fingerprint, including the two-player variants and out-of-range path.
+static int testMinigameTables(const char* path) {
+    auto host = std::make_unique<PS2Runtime>();
+    std::vector<uint8_t> ram(PS2_RAM_SIZE);
+    std::ifstream input(path, std::ios::binary);
+    if (!input.read(reinterpret_cast<char*>(ram.data() + 0x3b8180u), 939776))
+        throw std::runtime_error("Cannot load MINIGAME.BIN");
+    auto dispatch = [&](R5900Context* ctx) {
+        PS2Runtime::RecompiledFunction fn = nullptr;
+        if (!resolveGameCode(ram.data(), ctx->pc, fn) || !fn)
+            throw std::runtime_error("Missing MINIGAME function");
+        fn(ram.data(), ctx, host.get());
+    };
+    installMinigameTimers();
+    for (uint32_t pc : {0x406080u, 0x4519f0u}) {
+        R5900Context context{};
+        auto* ctx = &context;
+        ctx->pc = pc;
+        constexpr float time = 27.5f;
+        std::memcpy(ram.data() + 0xaba1e0u, &time, sizeof(time));
+        SET_GPR_U32(ctx, 4, 0xaba1e0u);
+        SET_GPR_U32(ctx, 31, 0x1400a0u);
+        dispatch(ctx);
+        if (ctx->pc != 0x3f74c0u || ctx->f[12] != time ||
+            GPR_U32(ctx, 4) != (pc == 0x4519f0u ? 20u : 19u) ||
+            GPR_U32(ctx, 31) != 0x1400a0u || !host->hasFunction(0x1331a0u))
+            throw std::runtime_error("Invalid MINIGAME timer callback");
+    }
+    struct Switch { uint32_t start, resume, first, fallback; };
+    for (auto table : {Switch{0x3f8ba0u, 0x3f8f50u, 0x4941b0u, 0u},
+                       Switch{0x3f8f90u, 0x3f9334u, 0x100fu, 0xffffffffu},
+                       Switch{0x3f9380u, 0x3f9754u, 0x1005u, 0xffffffffu}}) {
+        for (unsigned i = 0; i <= 75; ++i) {
+            for (unsigned variant : {0u, 1u}) {
+                R5900Context context{};
+                auto* ctx = &context;
+                ctx->pc = table.start;
+                SET_GPR_U32(ctx, 4, i);
+                SET_GPR_U32(ctx, 5, variant);
+                SET_GPR_U32(ctx, 31, 0x3fdf60u);
+                dispatch(ctx);
+                const auto value = GPR_U32(ctx, 2);
+                if (ctx->pc != table.resume || (!i && value != table.first) ||
+                    (i == 75 && value != table.fallback))
+                    throw std::runtime_error("Invalid MINIGAME switch result");
+                dispatch(ctx);
+                if (ctx->pc != 0x3fdf60u)
+                    throw std::runtime_error("Invalid MINIGAME return");
+            }
+        }
+    }
+    std::cout << "MINIGAME: 2 timers and 456 switch and return checks passed.\n";
+    return 0;
+}
+
 int main(int argc, char** argv) {
     try {
+        if (argc == 3 && std::string_view(argv[1]) == "--test-house") return testHouseCallbacks(argv[2]);
+        if (argc == 3 && std::string_view(argv[1]) == "--test-minigames") return testMinigameTables(argv[2]);
         if (argc == 2 && std::string_view(argv[1]) == "--test-interrupts") return testInterruptMask();
         const auto executable = std::filesystem::absolute(argv[0]);
         const auto data = executable.parent_path() / "data";
@@ -402,6 +743,13 @@ int main(int argc, char** argv) {
             std::cerr << "No se encuentran los datos de Bomberman Land 3: " << elf << '\n';
             return 2;
         }
+        // Arguments after the ELF and the disc are the guest's argv, given by LoadExecPS2.
+        if (argc > 3) {
+            std::vector<std::string> guestArguments;
+            for (int i = 3; i < argc; ++i) guestArguments.emplace_back(argv[i]);
+            ps2_syscalls::setBootArguments(std::move(guestArguments));
+        }
+        {
         PS2Runtime runtime;
         runtime.setMissingFunctionPolicy(PS2Runtime::MissingFunctionPolicy::Stop);
         if (!runtime.initialize("Bomberman Land 3 - Desarrollo")) {
@@ -415,7 +763,12 @@ int main(int argc, char** argv) {
         }
         std::string initialName = elf.filename().string();
         for (char& c : initialName) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+        if (initialName == "BATTLES.ELF") {
+            runtime.replaceFunction(0x002a90c8u, loadExecProgram);
+        }
         if (initialName != "BATTLES.ELF") {
+        // 0x112308 is the game's exec(path, argc, argv) wrapper that ends in LoadExecPS2 (0x108ce0).
+        runtime.replaceFunction(0x00112308u, loadExecProgram);
         runtime.replaceFunction(0x00109080u, gameEndOfHeap);
         runtime.replaceFunction(0x001073e8u, sdkService<ps2_stubs::sceMpegIsEnd>);
         // Exact missing eight-byte original function, generated with ps2xRecomp.
@@ -477,6 +830,8 @@ int main(int argc, char** argv) {
         auto diagnosticInput = startDiagnosticInput();
         runtime.run();
         shutdownOriginalSpu2();
+        }  // The window, GPU and audio close here, before LoadExecPS2 starts the next program.
+        if (!pendingExec.empty()) return runPendingExec(executable, elf, disc);
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "Error de ejecución: " << error.what() << '\n';

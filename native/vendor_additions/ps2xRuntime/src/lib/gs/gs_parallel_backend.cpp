@@ -14,9 +14,20 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
 #include <iostream>
 #include <mutex>
+#include <sstream>
 #include <stdexcept>
+#include <utility>
+
+#ifndef BL3_CACHED_ENV
+// Environment lookups are expensive on Windows (CRT lock + linear scan) and several sit on per-command,
+// per-packet or per-dispatch paths. The environment does not change while the game runs, so read once.
+#define BL3_CACHED_ENV(name) ([]() -> const char * { static const char *const cachedValue = std::getenv(name); return cachedValue; }())
+#endif
 
 namespace
 {
@@ -50,6 +61,71 @@ namespace
         default:
             return 32;
         }
+    }
+
+    // BL3_PGS_SSAA=1|2|4|8|16 picks paraLLEl-GS super-sampling (default 4). paraLLEl-GS clamps the
+    // rate to what the GPU supports (X4 always; X8/X16 need variable subgroup sizes 8..64 / 16..64).
+    ParallelGS::SuperSampling superSamplingFromEnv()
+    {
+        const char *value = std::getenv("BL3_PGS_SSAA");
+        if (!value || !*value)
+            return ParallelGS::SuperSampling::X4;
+        switch (std::strtoul(value, nullptr, 10))
+        {
+        case 1:
+            return ParallelGS::SuperSampling::X1;
+        case 2:
+            return ParallelGS::SuperSampling::X2;
+        case 4:
+            return ParallelGS::SuperSampling::X4;
+        case 8:
+            return ParallelGS::SuperSampling::X8;
+        case 16:
+            return ParallelGS::SuperSampling::X16;
+        default:
+            std::cerr << "[pgs] ignoring BL3_PGS_SSAA=" << value << " (expected 1, 2, 4, 8 or 16); using 4" << std::endl;
+            return ParallelGS::SuperSampling::X4;
+        }
+    }
+
+    // Page range [offset, offset + size) of VRAM covered by a FRAME/SCISSOR clear. A host write
+    // invalidates the super-samples of every page it maps, so a whole-VRAM map would also drop the
+    // SSAA data of the front buffer that is about to be scanned out. Returns false when the range
+    // cannot be bounded safely (unknown PSM, scissor wider than FBW, wrap past the end of VRAM).
+    bool framebufferPageRange(const GSContext &context, size_t &offset, size_t &size)
+    {
+        constexpr size_t PageBytes = 8192;
+        uint32_t pageHeight = 0;
+        switch (context.frame.psm & 63)
+        {
+        case GS_PSM_CT32:
+        case GS_PSM_CT24:
+        case GS_PSM_Z32:
+        case GS_PSM_Z24:
+            pageHeight = 32;
+            break;
+        case GS_PSM_CT16:
+        case GS_PSM_CT16S:
+        case GS_PSM_Z16:
+        case GS_PSM_Z16S:
+            pageHeight = 64;
+            break;
+        default:
+            return false;
+        }
+        // Same extents GSCpuBackend::ClearFramebuffer writes: [x0, max(x0, x1)] x [y0, max(y0, y1)].
+        const uint32_t fbw = context.frame.fbw;
+        const uint32_t x1 = std::max<uint32_t>(context.scissor.x0, context.scissor.x1);
+        const uint32_t y1 = std::max<uint32_t>(context.scissor.y0, context.scissor.y1);
+        if (!fbw || x1 >= fbw * 64u)
+            return false;
+        const size_t pages = size_t(fbw) * (size_t(y1) / pageHeight + 1u);
+        const size_t begin = size_t(context.frame.fbp) * PageBytes;
+        if (begin + pages * PageBytes > VramSize)
+            return false;
+        offset = begin;
+        size = pages * PageBytes;
+        return true;
     }
 
     using Reader = uint32_t (*)(uint8_t *, uint32_t, uint32_t, uint32_t, uint32_t);
@@ -123,6 +199,14 @@ namespace
             std::lock_guard<std::recursive_mutex> guard;
             explicit Lock(std::recursive_mutex &m) : guard(m) { Util::register_thread_index(0); }
         };
+        static bool perfEnabled() { static const bool enabled = std::getenv("BL3_GS_PERF") != nullptr; return enabled; }
+        const ParallelGS::SuperSampling superSampling = superSamplingFromEnv();
+        // paraLLEl-GS needs >= X4 (2x2 samples) to scan out at twice the resolution in each axis;
+        // BL3_PGS_NO_HIRES_SCANOUT=1 keeps SSAA but scans out at native resolution (anti-aliased only).
+        const bool highResolutionScanout =
+            unsigned(superSampling) >= 4u && std::getenv("BL3_PGS_NO_HIRES_SCANOUT") == nullptr;
+        uint32_t lastScanoutWidth = 0, lastScanoutHeight = 0;
+        bool lastScanoutHighRes = false;
         uint64_t bitblt = 0, trxreg = 0;
         GSTransferSnapshot transfer;
         size_t transferBytes = 0, uploadedBytes = 0;
@@ -134,9 +218,63 @@ namespace
         uint64_t presents = 0;
         uint64_t gifNs = 0, rawNs = 0, clearNs = 0, scanoutNs = 0;
         uint64_t vsyncNs = 0, fenceWaitNs = 0, cpuCopyNs = 0;
-        uint64_t finishNs = 0, finishes = 0;
+        uint64_t finishNs = 0, finishFlushNs = 0, finishIdleNs = 0, finishes = 0;
         uint64_t gifPackets = 0, rawWrites = 0, clears = 0;
         Vulkan::BufferHandle readbackBuffer;
+        // Optional one-frame-delayed readback ring. Each slot retains its own staging
+        // buffer and fence until the transfer is known to be complete.
+        struct ReadbackSlot
+        {
+            Vulkan::BufferHandle buffer;
+            Vulkan::Fence fence;
+            uint32_t width = 0, height = 0, displayFbp = 0;
+            bool pending = false;
+        };
+        std::array<ReadbackSlot, 3> readbackRing{};
+        uint64_t readbackSubmissions = 0;
+        mutable uint64_t gifTraceSeen = 0;
+
+        void traceGifPath(uint32_t path, const uint8_t *data, size_t size,
+                          const ParallelGS::GIFPath &before,
+                          const ParallelGS::GIFPath &after) const
+        {
+            const char *tracePath = BL3_CACHED_ENV("BL3_GIF_PATH_TRACE");
+            if (!tracePath || !*tracePath)
+                return;
+            const char *armPath = BL3_CACHED_ENV("BL3_GIF_CAPTURE_ARM_FILE");
+            if (armPath && *armPath && !std::filesystem::exists(armPath))
+                return;
+
+            const auto pending = [](const ParallelGS::GIFPath &state) {
+                return state.loop != state.tag.NLOOP;
+            };
+            const uint64_t traceIndex = gifTraceSeen++;
+            if (traceIndex >= 128 && !pending(before) && !pending(after))
+                return;
+
+            std::ofstream out(tracePath, std::ios::app);
+            if (!out)
+                return;
+            out << "{\"traceIndex\":" << traceIndex
+                << ",\"submission\":" << gifPackets
+                << ",\"path\":" << path
+                << ",\"bytes\":" << size
+                << ",\"firstLo\":\"0x" << std::hex << std::setw(16) << std::setfill('0') << word(data)
+                << "\",\"firstHi\":\"0x" << std::setw(16) << word(data + 8) << std::dec
+                << "\",\"before\":{\"nloop\":" << before.tag.NLOOP
+                << ",\"loop\":" << before.loop
+                << ",\"reg\":" << before.reg
+                << ",\"flg\":" << before.tag.FLG
+                << ",\"nreg\":" << before.tag.NREG
+                << ",\"pending\":" << (pending(before) ? "true" : "false")
+                << "},\"after\":{\"nloop\":" << after.tag.NLOOP
+                << ",\"loop\":" << after.loop
+                << ",\"reg\":" << after.reg
+                << ",\"flg\":" << after.tag.FLG
+                << ",\"nreg\":" << after.tag.NREG
+                << ",\"pending\":" << (pending(after) ? "true" : "false")
+                << "}}\n";
+        }
 
         void observeRegister(uint8_t addr, uint64_t value)
         {
@@ -225,15 +363,49 @@ namespace
             return false;
         }
 
+        // Experimental: submit a fence on the presentation queue instead of
+        // draining every queue on the device. Cross-queue ordering is not
+        // guaranteed here, so this mode remains opt-in for validation only.
+        void waitForFinish()
+        {
+            // All paraLLEl-GS work is submitted on the Generic queue (AsyncTransfer work is chained into it with
+            // wait semaphores and flush_submit ends with a Generic submit_empty), so a fence submitted on that queue
+            // after gs.flush() covers every relevant queue. BL3_FINISH_FENCE_EXPERIMENT=0 restores wait_idle().
+            static const bool scopedFence = [] {
+                const char *value = std::getenv("BL3_FINISH_FENCE_EXPERIMENT");
+                return !value || std::strcmp(value, "0") != 0;
+            }();
+            if (!scopedFence)
+            {
+                vk.device.wait_idle();
+                return;
+            }
+            auto cmd = vk.device.request_command_buffer();
+            Vulkan::Fence fence;
+            vk.device.submit(cmd, &fence);
+            fence->wait();
+        }
+
         bool on_finish(uint64_t) override
         {
-            const auto start = std::chrono::steady_clock::now();
-            gs.flush();
-            vk.device.wait_idle();
+            if (perfEnabled())
+            {
+                const auto start = std::chrono::steady_clock::now();
+                gs.flush();
+                const auto flushed = std::chrono::steady_clock::now();
+                waitForFinish();
+                const auto idleDone = std::chrono::steady_clock::now();
+                finishFlushNs += std::chrono::duration_cast<std::chrono::nanoseconds>(flushed - start).count();
+                finishIdleNs += std::chrono::duration_cast<std::chrono::nanoseconds>(idleDone - flushed).count();
+                finishNs += std::chrono::duration_cast<std::chrono::nanoseconds>(idleDone - start).count();
+                ++finishes;
+            }
+            else
+            {
+                gs.flush();
+                waitForFinish();
+            }
             priv.csr.fetch_or(2);
-            finishNs += std::chrono::duration_cast<std::chrono::nanoseconds>(
-                            std::chrono::steady_clock::now() - start).count();
-            ++finishes;
             return false;
         }
 
@@ -255,8 +427,26 @@ namespace
 #else
             setenv("PGS_SKIP_COMPILATION_TASKS", "1", 0);
 #endif
-            if (!gs.init(&vk.device, ParallelGS::GSOptions{}))
+            ParallelGS::GSOptions options{};
+            options.super_sampling = superSampling;
+            // Textures sampled from SSAA render targets keep their super-samples (render-to-texture effects).
+            options.super_sampled_textures = std::getenv("BL3_PGS_SSAA_TEXTURES") != nullptr;
+            if (!gs.init(&vk.device, options))
                 throw std::runtime_error("parallel-gs: GS initialization failed; check Vulkan feature diagnostics above");
+            if (std::getenv("BL3_PGS_BACKBUFFER_PROMOTION"))
+            {
+                // Scan out the source of an end-of-frame blit (e.g. 512->640 stretch or 32->16-bit
+                // dither copy) so the high-resolution scanout keeps its SSAA detail. Not accurate.
+                ParallelGS::Hacks hacks{};
+                hacks.backbuffer_promotion = true;
+                gs.set_hacks(hacks);
+            }
+            std::cerr << "[pgs] super-sampling requested X" << unsigned(superSampling)
+                      << " (clamped to the GPU maximum) high_resolution_scanout="
+                      << (highResolutionScanout ? 1 : 0)
+                      << " ssaa_textures=" << (options.super_sampled_textures ? 1 : 0)
+                      << " backbuffer_promotion=" << (std::getenv("BL3_PGS_BACKBUFFER_PROMOTION") ? 1 : 0)
+                      << std::endl;
             gs.set_signal_interface(this);
         }
 
@@ -287,6 +477,8 @@ namespace
             gs.flush();
             vk.device.wait_idle();
             gs.reset_context_state();
+            readbackRing = {};
+            readbackSubmissions = 0;
             bitblt = trxreg = transferBytes = uploadedBytes = uploadTailSize = 0;
             fifoOffset = 16;
             transfer = {};
@@ -299,7 +491,12 @@ namespace
                 throw std::invalid_argument("parallel-gs: invalid GIF path or size");
             if (!data || !size)
                 return;
-            const auto start = std::chrono::steady_clock::now();
+            // Two clock reads per GIF packet are expensive when thousands of
+            // packets are submitted. Preserve them only for diagnostic runs.
+            const bool measureGif = perfEnabled();
+            const auto start = measureGif ? std::chrono::steady_clock::now()
+                                          : std::chrono::steady_clock::time_point{};
+            const auto stateBeforeReset = gs.get_gif_path(path);
             // The native runtime submits independently framed DMA buffers. Its CPU
             // decoder starts at a fresh GIFtag for every buffer, including buffers
             // whose final IMAGE tag advertises more qwords than the buffer holds.
@@ -308,15 +505,19 @@ namespace
             gs.get_gif_path(path) = {};
             observeGIF(path, data, size);
             gs.gif_transfer(path, data, size);
-            gifNs += std::chrono::duration_cast<std::chrono::nanoseconds>(
-                         std::chrono::steady_clock::now() - start).count();
+            traceGifPath(path, data, size, stateBeforeReset, gs.get_gif_path(path));
+            if (measureGif)
+                gifNs += std::chrono::duration_cast<std::chrono::nanoseconds>(
+                             std::chrono::steady_clock::now() - start).count();
             ++gifPackets;
         }
 
         void WriteRegisterRaw(uint8_t addr, uint64_t value) override
         {
             Lock lock(mutex);
-            const auto start = std::chrono::steady_clock::now();
+            const bool measure = perfEnabled();
+            const auto start = measure ? std::chrono::steady_clock::now()
+                                       : std::chrono::steady_clock::time_point{};
             if (addr >= 128)
                 return; // Reserved addresses never index upstream's 128-entry table.
             observeRegister(addr, value);
@@ -340,9 +541,12 @@ namespace
                 return;
             }
             gs.write_register(static_cast<ParallelGS::RegisterAddr>(addr), value);
-            rawNs += std::chrono::duration_cast<std::chrono::nanoseconds>(
-                         std::chrono::steady_clock::now() - start).count();
-            ++rawWrites;
+            if (measure)
+            {
+                rawNs += std::chrono::duration_cast<std::chrono::nanoseconds>(
+                             std::chrono::steady_clock::now() - start).count();
+                ++rawWrites;
+            }
         }
 
         void Submit(const GSPrimitiveBatch &) override
@@ -396,7 +600,12 @@ namespace
         void Sync(GSSyncReason reason) override
         {
             Lock lock(mutex);
-            if (reason == GSSyncReason::Finish || reason == GSSyncReason::Reset)
+            if (reason == GSSyncReason::Finish)
+            {
+                gs.flush();
+                waitForFinish();
+            }
+            else if (reason == GSSyncReason::Reset)
             {
                 gs.flush();
                 vk.device.wait_idle();
@@ -409,7 +618,9 @@ namespace
             std::lock_guard<std::mutex> presentLock(presentMutex);
             std::unique_lock<std::recursive_mutex> lock(mutex);
             Util::register_thread_index(0);
-            const auto start = std::chrono::steady_clock::now();
+            const bool measure = perfEnabled();
+            const auto start = measure ? std::chrono::steady_clock::now()
+                                       : std::chrono::steady_clock::time_point{};
             gs.flush();
             auto &p = gs.get_priv_register_state();
             p.qwords_lo[0] = request.pmode;
@@ -430,10 +641,22 @@ namespace
             info.dst_stage = VK_PIPELINE_STAGE_2_COPY_BIT;
             info.dst_access = VK_ACCESS_2_TRANSFER_READ_BIT;
             info.crtc_offsets = true;
-            const auto vsyncStart = std::chrono::steady_clock::now();
+            // Full progressive frames instead of the bob/MAD deinterlacer, and no two-circuit
+            // flicker-filter blend: sharper and steadier on a PC monitor.
+            static const bool progressive = std::getenv("BL3_PGS_INTERLACED") == nullptr;
+            static const bool antiBlur = progressive && std::getenv("BL3_PGS_NO_ANTIBLUR") == nullptr;
+            info.force_progressive = progressive;
+            info.anti_blur = antiBlur;
+            // 2x width and height from the super-samples. paraLLEl-GS silently falls back to a native
+            // scanout when it cannot (interlaced/deinterlaced output, EXTWRITE, < X4); the frame size
+            // then simply changes and the host texture follows.
+            info.high_resolution_scanout = highResolutionScanout && progressive;
+            const auto vsyncStart = measure ? std::chrono::steady_clock::now()
+                                            : std::chrono::steady_clock::time_point{};
             auto scanout = gs.vsync(info);
-            vsyncNs += std::chrono::duration_cast<std::chrono::nanoseconds>(
-                           std::chrono::steady_clock::now() - vsyncStart).count();
+            if (measure)
+                vsyncNs += std::chrono::duration_cast<std::chrono::nanoseconds>(
+                               std::chrono::steady_clock::now() - vsyncStart).count();
             if (++presents % 600 == 0)
                 std::cerr << "[pgs] presents=" << presents << " vram/fifo readbacks=" << readbacks << std::hex
                           << " pmode=" << request.pmode << " smode2=" << request.smode2 << " dispfb1=" << request.dispfb1
@@ -441,7 +664,7 @@ namespace
                           << " display2=" << request.display2 << std::dec << std::endl;
             if (!scanout.image)
             {
-                if (presents <= 8u || presents % 10u == 0u)
+                if (measure && (presents <= 8u || presents % 10u == 0u))
                     std::cerr << "[pgs:perf] no scanout presents=" << presents
                               << " gif_packets=" << gifPackets
                               << " gif_ms=" << gifNs / 1e6
@@ -455,43 +678,93 @@ namespace
             // ponytail: synchronous scanout readback every present; GL interop (#285) replaces it for on-screen use.
             const auto &image = *scanout.image;
             const uint32_t w = image.get_width(), h = image.get_height();
+            if (w != lastScanoutWidth || h != lastScanoutHeight || scanout.high_resolution_scanout != lastScanoutHighRes)
+            {
+                std::cerr << "[pgs] scanout " << w << "x" << h << " (internal " << scanout.internal_width << "x"
+                          << scanout.internal_height << ", mode " << scanout.mode_width << "x" << scanout.mode_height
+                          << ") high_resolution=" << (scanout.high_resolution_scanout ? 1 : 0) << std::endl;
+                lastScanoutWidth = w;
+                lastScanoutHeight = h;
+                lastScanoutHighRes = scanout.high_resolution_scanout;
+            }
             const VkDeviceSize bytes = VkDeviceSize(w) * h * 4;
-            if (!readbackBuffer || readbackBuffer->get_create_info().size < bytes)
+            // The experimental ring submits frame N, then reads the completed N-1.
+            // No frame resources are reused until their own fence has been waited.
+            // BL3_PGS_READBACK_RING=1 opts in; the legacy synchronous path remains default.
+            static const bool ringEnabled = std::getenv("BL3_PGS_READBACK_RING") != nullptr;
+            // Depth 3 gives the GPU an additional frame of overlap; default remains depth 2.
+            static const size_t ringDepth = std::getenv("BL3_PGS_READBACK_DEPTH") &&
+                std::strcmp(std::getenv("BL3_PGS_READBACK_DEPTH"), "3") == 0 ? 3u : 2u;
+            const size_t submitIndex = size_t(++readbackSubmissions % ringDepth);
+            ReadbackSlot *submitSlot = ringEnabled ? &readbackRing[submitIndex] : nullptr;
+            Vulkan::BufferHandle &destination = ringEnabled ? submitSlot->buffer : readbackBuffer;
+            if (ringEnabled && submitSlot->pending)
+                throw std::logic_error("parallel-gs readback ring slot reused before completion");
+            if (!destination || destination->get_create_info().size < bytes)
             {
                 Vulkan::BufferCreateInfo bi{};
                 bi.size = bytes;
                 bi.domain = Vulkan::BufferDomain::CachedHost;
                 bi.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-                readbackBuffer = vk.device.create_buffer(bi);
+                destination = vk.device.create_buffer(bi);
             }
             auto cmd = vk.device.request_command_buffer();
-            cmd->copy_image_to_buffer(*readbackBuffer, image, 0, {0, 0, 0}, {w, h, 1}, 0, 0,
+            cmd->copy_image_to_buffer(*destination, image, 0, {0, 0, 0}, {w, h, 1}, 0, 0,
                                       {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1});
             cmd->barrier(VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
                          VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT);
             Vulkan::Fence fence;
             vk.device.submit(cmd, &fence);
-            const auto fenceStart = std::chrono::steady_clock::now();
+            if (ringEnabled)
+            {
+                submitSlot->fence = std::move(fence);
+                submitSlot->width = w;
+                submitSlot->height = h;
+                submitSlot->displayFbp = uint32_t(request.dispfb1 & 511);
+                submitSlot->pending = true;
+                if (readbackSubmissions < ringDepth)
+                    return {}; // Prime the ring; no completed older frame yet.
+            }
+
+            ReadbackSlot *readySlot = ringEnabled ? &readbackRing[(submitIndex + 1u) % ringDepth] : nullptr;
+            Vulkan::Fence &readyFence = ringEnabled ? readySlot->fence : fence;
+            Vulkan::BufferHandle &readyBuffer = ringEnabled ? readySlot->buffer : readbackBuffer;
+            if (ringEnabled && !readySlot->pending)
+                throw std::logic_error("parallel-gs readback ring has no pending frame");
+            const auto fenceStart = measure ? std::chrono::steady_clock::now()
+                                            : std::chrono::steady_clock::time_point{};
             lock.unlock();
-            fence->wait();
+            readyFence->wait();
             lock.lock();
-            fenceWaitNs += std::chrono::duration_cast<std::chrono::nanoseconds>(
-                               std::chrono::steady_clock::now() - fenceStart).count();
+            if (measure)
+                fenceWaitNs += std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                   std::chrono::steady_clock::now() - fenceStart).count();
 
             PresentationFrame frame;
-            frame.width = w;
-            frame.height = h;
-            const auto copyStart = std::chrono::steady_clock::now();
+            frame.width = ringEnabled ? readySlot->width : w;
+            frame.height = ringEnabled ? readySlot->height : h;
+            frame.rowPitch = frame.width * 4u; // copy_image_to_buffer with row_length 0: tightly packed
+            const VkDeviceSize readyBytes = VkDeviceSize(frame.width) * frame.height * 4;
+            const auto copyStart = measure ? std::chrono::steady_clock::now()
+                                           : std::chrono::steady_clock::time_point{};
             const auto *mapped = static_cast<const uint8_t *>(
-                vk.device.map_host_buffer(*readbackBuffer, Vulkan::MEMORY_ACCESS_READ_BIT));
-            frame.pixels.assign(mapped, mapped + bytes);
-            vk.device.unmap_host_buffer(*readbackBuffer, Vulkan::MEMORY_ACCESS_READ_BIT);
-            cpuCopyNs += std::chrono::duration_cast<std::chrono::nanoseconds>(
-                             std::chrono::steady_clock::now() - copyStart).count();
-            frame.displayFbp = frame.sourceFbp = uint32_t(request.dispfb1 & 511);
-            scanoutNs += std::chrono::duration_cast<std::chrono::nanoseconds>(
-                            std::chrono::steady_clock::now() - start).count();
-            if (presents <= 8u || presents % 10u == 0u)
+                vk.device.map_host_buffer(*readyBuffer, Vulkan::MEMORY_ACCESS_READ_BIT));
+            frame.pixels.assign(mapped, mapped + readyBytes);
+            vk.device.unmap_host_buffer(*readyBuffer, Vulkan::MEMORY_ACCESS_READ_BIT);
+            frame.displayFbp = frame.sourceFbp =
+                ringEnabled ? readySlot->displayFbp : uint32_t(request.dispfb1 & 511);
+            if (measure)
+                cpuCopyNs += std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                 std::chrono::steady_clock::now() - copyStart).count();
+            if (ringEnabled)
+            {
+                readySlot->fence = {};
+                readySlot->pending = false;
+            }
+            if (measure)
+                scanoutNs += std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                std::chrono::steady_clock::now() - start).count();
+            if (measure && (presents <= 8u || presents % 10u == 0u))
                 std::cerr << "[pgs:perf] presents=" << presents
                           << " gif_packets=" << gifPackets
                           << " gif_ms=" << gifNs / 1e6
@@ -503,6 +776,8 @@ namespace
                           << " fence_wait_ms=" << fenceWaitNs / 1e6
                           << " cpu_copy_ms=" << cpuCopyNs / 1e6
                           << " finish_n=" << finishes << " finish_ms=" << finishNs / 1e6
+                          << " finish_flush_ms=" << finishFlushNs / 1e6
+                          << " finish_idle_ms=" << finishIdleNs / 1e6
                           << " readbacks=" << readbacks << '\n';
             return frame;
         }
@@ -536,17 +811,34 @@ namespace
         bool ClearFramebuffer(const GSContext &context, uint32_t rgba) override
         {
             Lock lock(mutex);
-            const auto start = std::chrono::steady_clock::now();
-            gs.map_vram_read(0, VramSize);
-            auto *mapped = static_cast<uint8_t *>(gs.map_vram_write(0, VramSize));
+            const bool measure = perfEnabled();
+            const auto start = measure ? std::chrono::steady_clock::now()
+                                       : std::chrono::steady_clock::time_point{};
+            // Map only the pages of the cleared frame: end_vram_write drops the super-samples and the
+            // texture-cache entries of every mapped page, so a whole-VRAM map after sceGsSwapDBuff would
+            // wipe the SSAA data of the front buffer right before it is scanned out (pixelated
+            // high-resolution scanout) and re-upload 4 MiB. BL3_PGS_FULL_CLEAR=1 restores the old map.
+            static const bool fullClear = std::getenv("BL3_PGS_FULL_CLEAR") != nullptr;
+            size_t offset = 0, size = VramSize;
+            if (fullClear || !framebufferPageRange(context, offset, size))
+            {
+                offset = 0;
+                size = VramSize;
+            }
+            gs.map_vram_read(offset, size);
+            // map_vram_write returns base + offset; the CPU clear addresses VRAM from its base.
+            auto *mapped = static_cast<uint8_t *>(gs.map_vram_write(offset, size)) - offset;
             GSCpuBackend clearBackend;
             clearBackend.Initialize(mapped, static_cast<uint32_t>(VramSize));
             const bool result = clearBackend.ClearFramebuffer(context, rgba);
-            gs.end_vram_write(0, VramSize);
+            gs.end_vram_write(offset, size);
             ++readbacks;
-            clearNs += std::chrono::duration_cast<std::chrono::nanoseconds>(
-                           std::chrono::steady_clock::now() - start).count();
-            ++clears;
+            if (measure)
+            {
+                clearNs += std::chrono::duration_cast<std::chrono::nanoseconds>(
+                               std::chrono::steady_clock::now() - start).count();
+                ++clears;
+            }
             return result;
         }
 

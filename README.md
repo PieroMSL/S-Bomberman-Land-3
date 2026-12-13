@@ -2,11 +2,11 @@
 
 Abre **Lanzar Bomberman Land 3.cmd** o el acceso directo **Bomberman Land 3 - Compilacion vigente** del escritorio. Ambos usan el mismo EXE de desarrollo, sin copiarlo a otra carpeta. El lanzador fija las rutas absolutas, utiliza la ISO japonesa original y muestra el hash del ejecutable.
 
-El proyecto está en desarrollo. Consulta `reports/exit_callbacks_result.json` y `native/ESTADO.md` para el último resultado comprobado. Una compilación correcta no garantiza menú ni partida funcionales. La traducción está fuera del alcance actual.
+El proyecto está en desarrollo. Consulta `reports/event_callbacks_result.json` y `native/ESTADO.md` para el último resultado comprobado. La prueba del 29 de noviembre confirmó navegación del menú japonés con el DualSense; al iniciar una partida la imagen queda gris y el rendimiento es bajo. Todavía no hay una partida jugable validada. La traducción está fuera del alcance actual.
 
 ## Copia de código en GitHub
 
-Este repositorio publica únicamente código, configuración y documentación del port. La ISO, los recursos originales, los ejecutables, las fuentes recompiladas generadas, las partidas guardadas y los registros de ejecución permanecen en la computadora local. El código base del runtime es [ran-j/PS2Recomp](https://github.com/ran-j/PS2Recomp), revisión `e5636981a1c9de368f6b71e819c3dc188dfedbf4`. Sus cambios locales están en `native/PS2Recomp.local.patch`; los seis archivos nuevos del runtime están en `native/vendor_additions/` con las mismas rutas relativas. ParaLLEl-GS se obtiene de [Arntzen-Software/parallel-gs](https://github.com/Arntzen-Software/parallel-gs), revisión `3a66c1976170cbc2cb53a3593fabbc7c4b2ccfbd`.
+Este repositorio publica únicamente código, configuración y documentación del port. La ISO, los recursos originales, los ejecutables, las fuentes recompiladas generadas, las partidas guardadas y los registros de ejecución permanecen en la computadora local. El código base del runtime es [ran-j/PS2Recomp](https://github.com/ran-j/PS2Recomp), revisión `e5636981a1c9de368f6b71e819c3dc188dfedbf4`. Sus cambios locales están en `native/PS2Recomp.local.patch`; los ocho archivos nuevos del runtime están en `native/vendor_additions/` (la traducción VU1 generada `src/lib/vu/aot/*.inc` se conserva solo localmente) con las mismas rutas relativas. ParaLLEl-GS se obtiene de [Arntzen-Software/parallel-gs](https://github.com/Arntzen-Software/parallel-gs), revisión `3a66c1976170cbc2cb53a3593fabbc7c4b2ccfbd`.
 
 La copia de GitHub permite revisar y proponer cambios, pero no reproduce la compilación sin los recursos y las fuentes generadas que se conservan localmente. El runtime local no se ha sustituido por la copia publicada.
 

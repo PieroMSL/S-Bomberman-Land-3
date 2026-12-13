@@ -1,6 +1,31 @@
 # Bomberman Land 3: estado del port para Windows
 
-El objetivo solicitado sigue pendiente. Existe un ejecutable nativo de desarrollo, pero todavía no llega al menú ni permite jugar. No es una versión jugable para entregar.
+El objetivo solicitado sigue pendiente. El ejecutable de desarrollo navega el menú japonés, entra en la partida y avanza la introducción del barco con diálogos. La escena 3D va a unos 42-44 de 60 VSync por segundo. No se ha demostrado todavía movimiento libre, guardado ni carga.
+
+## Continuación del port — 2026-12-12
+
+EXE `76B026C609C7BD9A612324195C56EFACB8BA02313CF20D2C3F619E7C0B9C8707`. Compilación, `--test-interrupts` y `tools/launch_game.ps1 -ValidateOnly` correctos.
+
+- **Pantalla gris corregida.** En el intérprete VU1, `JR`/`JALR` leían el valor VI anterior también cuando la escritura estaba en el slot de retardo de una rama tomada. El microprograma de `0x10` saltaba a `0x14b8`, giraba unos 2 M ciclos y terminaba en XGKICK de la dirección 0 (las señales `0xfffffffb`). Corregido en `ps2_vu1_lower.cpp`.
+- **Bloqueo de la primera escena.** Objetos compilados con cabeceras antiguas pisaban el estado del VU1; Ninja no detecta dependencias de cabeceras con MSVC en español. Tras editar cabeceras del runtime hay que borrar los objetos anteriores a la cabecera.
+- **FINISH.** Fence acotada por defecto: latencia por FINISH de 18,9 ms a 2,7 ms y scanout de 31,0 ms a 2,6 ms, con el mismo binario y la misma ruta.
+- **VU1 traducido a C++ (AOT).** El juego usa una sola imagen de microcódigo VU1 (`600f9fbcce5093ea`). `ps2_vu1_core.cpp` (`writeAotTranslation`, activado con `BL3_VU_AOT_GEN=<dir>`) la traduce a `src/lib/vu/aot/vu1_600f9fbcce5093ea.inc`, que incluye `ps2_vu1_aot.cpp`; el intérprete queda como respaldo (`BL3_VU_NO_AOT=1`). Se conservan scoreboard, esperas, flags (vida de la flag MAC por flujo de datos global) y orden de escrituras. El `.inc` deriva del microcódigo del juego: se conserva solo localmente, como `native/generated`. Coste por par VU1 en la cubierta: intérprete 77,5 ns, AOT 19,9 ns. VSync/s en la cubierta: 10 antes, 42-44 ahora.
+- **Destinos MIPS ausentes.** Una sesión del usuario desde el lanzador (`reports/runs/20261212_041625_673`) terminó en JALR `0x2aa1ac` → `0x2a97e0`, función alcanzada por la tabla de punteros `0x2c7970` y sin compilar. Un barrido de tablas de punteros en datos encontró 149 destinos más en 13 huecos sin compilar entre rangos. Se añadieron 14 rangos a `main.flow.csv` y sus entradas al TOML, se regeneró `main_flow` y se ejecutó `tools/integrate_flow_generation.py`: 32.354 entradas, y el código previo no cambió (solo archivos nuevos). Respaldos en `backups/flow_2a97e0_before` y `backups/flow_gaps_before_*`.
+- **Prueba con entradas de diagnóstico** (`reports/runs/move3_20261212_055905`): ○ avanza los diálogos de Kurobon y Pretty Bomber, sin destinos ausentes. La introducción continúa más allá de 40 pulsaciones; el movimiento libre aún no se ha alcanzado en prueba automática.
+
+## Continuación del port — 2026-11-29
+
+Esta sección describe la comprobación más reciente; los apartados siguientes conservan el historial.
+
+Se comprobó el trabajo guardado antes de modificarlo: los 75 callbacks ya estaban integrados y había capturas posteriores del menú. El registro de cierre del 7 de noviembre señalaba JALR `0x140098` a `0x2403b0`, perteneciente a la cola de callbacks registrada por `0x137660`. Se reutilizó Ghidra en modo de solo lectura y sin análisis general: 79 llamadas de registro, 57 callbacks constantes confirmados y tres argumentos dinámicos o nulos. Cinco destinos no estaban en los mapas activos: `0x12c210`, `0x1c78c0`, `0x1d8d90`, `0x1d8ea0`, `0x2403b0`. No se ha demostrado cierre exhaustivo de destinos dinámicos.
+
+Se incorporaron 61 rangos originales a la generación adicional `main_flow`; quedan 31.520 entradas, conservando las 30.541 anteriores. El control estático no encontró saltos directos ni continuaciones de fragmentos compilados sin registrar. Se mantuvo el cuerpo completo de escena `0x265810..0x2659d0` y sus bindings propios. Solo se regeneró `main_flow`, sin tocar los originales ni los overlays. La compilación incremental y `--test-interrupts` terminaron correctamente. EXE SHA-256: `79b5df225c7d826285bc430fdb57e8ca6c0fb43371cba2adb278b156e09aedc5`.
+
+Una ejecución desde el lanzador canónico con ISO japonesa original, limitada a 300 segundos, está en `reports/runs/20261129_210917_228`. El usuario confirmó entrada y selección en el menú; el registro muestra círculo en host y EE y no contiene destinos MIPS ausentes. La captura `observed_after_circle.png` muestra el menú de Bomberman Land. Tras seleccionar la partida hubo carga y pantalla gris, conservada como `final_gray.png`; el usuario confirmó pocos FPS. El proceso registró una solicitud de cierre de ventana. El lanzador no recuperó el código de salida: no se debe interpretar ese valor nulo como salida correcta.
+
+El registro contiene 340 diagnósticos VU1 `0xfffffffb`. La revisión del código confirma que es un valor sintético emitido por `progressXgkick` al superar el búfer de paquete de 64 KiB, no una instrucción original inválida. La causa del tamaño incorrecto o excesivo del paquete sigue pendiente. Se reutilizaron las capturas VIF/VU del 8 de noviembre: 146 agotamientos de presupuesto entre 1.022 llamadas; los volcados iniciales repiten el bucle de copia `0x5e8..0x608`. Esto orienta la siguiente comprobación hacia la cabecera consumida mediante TOP y el origen del GIFtag; no justifica por sí solo cambiar TOP, aumentar el búfer ni sustituir el renderer.
+
+Respaldos verificados: `backups/event_callbacks_before_20261129_210107.zip` (1.760 archivos de fuentes/configuración, sin ISO) y `backups/event_validation_saves_20261129_210426.zip` (tres archivos de guardado). Resultado y limitaciones: `reports/event_callbacks_result.json`; cobertura: `reports/event_callbacks_coverage.json`. No se modificaron los subsistemas gráficos, audio, RPC, MPEG o PAD en esta intervención. Gameplay y fluidez audiovisual siguen pendientes.
 
 ## Ruta de guardado — 2026-11-04 (trabajo en curso)
 
@@ -124,3 +149,22 @@ Entrada principal: Lanzar Bomberman Land 3.cmd, con acceso directo de escritorio
 Recuperados 37 wrappers originales de tres instrucciones con referencias Ghidra, incluido 0x2347d0; 423 entradas registradas, 181 transferencias directas comprobadas sin destinos ausentes. Compilación incremental correcta. Una ejecución visible desde el CMD vigente, límite 300 segundos: 150 imágenes MPEG, DualSense conectado, ninguna pulsación física registrada ni nuevo destino ausente. Fotograma final negro. NO se demostró ejecución del callback 0x2347d0, menú, navegación ni actividad. No afirmar que el arranque completo está arreglado. La repetición de audio no queda explicada únicamente por el antiguo destino MIPS; no se modificaron subsistemas de audio/MPEG.
 
 Se archivaron main.probe.toml y assess_probe.py con copia verificada; no se borró código, recursos ni generaciones antiguas. Duplicados comprobados por hash conservados según contexto. Informe consolidado: reports/startup_integral_result.json.
+
+### Ritmo y presentación — 2026-12-12 (tarde)
+
+- **Aceleración en menús corregida** (`EeScheduler.cpp`): el VBlank siguiente se programaba a la hora
+  del anterior + 16,7 ms aunque el juego fuera atrasado, así que tras una escena lenta los VBlank
+  perdidos se recuperaban seguidos (hasta 337 VSync en ~2 s). Ahora, si el atraso supera un periodo,
+  el reloj se reancla en la hora actual. Medida: `reports/runs/title2_20261212_083044` (antes, 148
+  ventanas >60/s) frente a `reports/runs/pace_20261212_105958` (máx. 153 por ventana de 120 presentes).
+- **Imagen**: la textura de presentación usa filtrado bilineal (`BL3_PRESENT_NEAREST` recupera el
+  escalado por vecino más cercano).
+- EXE `B1B3D4FB6418C1E6CD928A079902956372C4D4C2A8E465FEA55D2DECDC5613B2`; `--test-interrupts` = 0.
+- Pendiente: pantalla negra al entrar en un minijuego (`reports/runs/20261212_103339_592`, sin
+  traza; falta saber qué minijuego) y velocidad de las escenas 3D (~42–44 VSync/s).
+- **Minijuegos**: la Battle Game del menú llama a `LoadExecPS2("cdrom0:\BATTLES.ELF;1", 6 args)`
+  (0x14bd8c → 0x108ce0); el runtime no implementa la syscall 6 y queda en negro
+  (`reports/runs/battle2_20261212_110737`). Arrancado directamente, BATTLES.ELF se queda en
+  pc=0x1cbf8c tras 2 paquetes GIF (`reports/runs/battles_direct_111430`). La pantalla negra del
+  minijuego de la historia no pasó por `LoadExecPS2`; el sondeo `[native:probe]`/`[native:thread]`
+  queda activo cada ~10 s sin `BL3_TRACE` para capturarla. EXE `F33F31EC…6ED3`.

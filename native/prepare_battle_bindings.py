@@ -96,6 +96,9 @@ def generate_bindings():
     for helper in helpers:
         lines += [f'BL3_BATTLE_SDK({helper["battle_address"]}u, ps2_syscalls::{helper["name"]})']
     lines += [f'BL3_BATTLE_CUSTOM(0x{private_load:08x}u, battleLoadModule)',
+              # _sceSifLoadModuleBuffer: IRX images copied from IRX.MRG into IOP heap.
+              'BL3_BATTLE_CUSTOM(0x002a73c0u, battleLoadModuleBuffer)',
+              'BL3_BATTLE_CUSTOM(0x002a12c0u, battleTtyWrite)',
               'BL3_BATTLE_CUSTOM(0x0027fde8u, battleLayerSearchFile)',
               'BL3_BATTLE_CUSTOM(0x0027f850u, battleSetDiscCallback)',
               'BL3_BATTLE_CUSTOM(0x00280b48u, battleReadDisc)']

@@ -8,7 +8,15 @@ import time
 import subprocess
 import argparse
 import shutil
+import atexit
 from pathlib import Path
+
+def _drop_binaries(folder):
+    """Runs at exit: keep the run's logs and saves, not its 140 MB copy of the EXE."""
+    for binary in [*folder.glob("*.exe"), *folder.glob("*.dll")]:
+        try: binary.unlink()
+        except OSError: pass
+
 
 def main():
     parser = argparse.ArgumentParser(description='Exercise an explicit save choice on an isolated memory card; inspect captured screens before certifying UI behavior.')
@@ -30,6 +38,7 @@ def main():
     isolated_bin.mkdir()
     for dependency in exe.parent.glob('*.dll'):
         os.link(dependency, isolated_bin / dependency.name)
+    atexit.register(_drop_binaries, isolated_bin)
     shutil.copy2(exe, isolated_bin / exe.name)
     exe = isolated_bin / exe.name
     

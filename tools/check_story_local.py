@@ -1,6 +1,15 @@
 from pathlib import Path
 import sys,os,subprocess,time,shutil,hashlib,json
+import atexit
 from PIL import Image,ImageChops,ImageStat
+
+def _drop_binaries(folder):
+    """Runs at exit: keep the run's logs and saves, not its 140 MB copy of the EXE."""
+    for binary in [*folder.glob("*.exe"), *folder.glob("*.dll")]:
+        try: binary.unlink()
+        except OSError: pass
+
+
 root=Path(__file__).resolve().parents[1]
 src=root/'native/build/tools/ps2xRuntime'
 kart='--kart' in sys.argv
@@ -9,6 +18,7 @@ run=root/'reports/runs'/time.strftime(('kart' if kart else 'story')+'_check_%Y%m
 d=run/'bin'
 d.mkdir(parents=True)
 print(run,flush=True)
+atexit.register(_drop_binaries, d)
 shutil.copy2(exe,d/exe.name)
 for f in src.glob('*.dll'): os.link(f,d/f.name)
 shutil.copytree(Path(sys.argv[sys.argv.index('--saves')+1]) if '--saves' in sys.argv else src/'saves',d/'saves')

@@ -31,4 +31,8 @@ finally:
     try: shutil.copyfile(frame,run/'final.png')
     except OSError: pass
     p.kill(); p.wait()
+    # The hash is in sha256.txt: do not leave a 140 MB copy of the EXE per run.
+    for f in [d/exe.name,*d.glob('*.dll')]:
+        try: f.unlink()
+        except OSError: pass
 print('rc',p.returncode,'steps',seen,flush=True)

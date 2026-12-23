@@ -11,7 +11,14 @@ import shutil
 import subprocess
 import time
 
+import atexit
 from PIL import Image, ImageChops, ImageStat
+
+def _drop_binaries(folder):
+    """Runs at exit: keep the run's logs and saves, not its 140 MB copy of the EXE."""
+    for binary in [*folder.glob("*.exe"), *folder.glob("*.dll")]:
+        try: binary.unlink()
+        except OSError: pass
 
 
 def sha256(path: Path) -> str:
@@ -50,6 +57,7 @@ def main() -> int:
     source_dir = root / "native" / "build" / "tools" / "ps2xRuntime"
     source_exe = source_dir / "BombermanLand3.exe"
     exe = binary_dir / source_exe.name
+    atexit.register(_drop_binaries, binary_dir)
     shutil.copy2(source_exe, exe)
     for dll in source_dir.glob("*.dll"):
         os.link(dll, binary_dir / dll.name)

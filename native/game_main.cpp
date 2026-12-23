@@ -1,3 +1,4 @@
+#include <array>
 #include "ps2_runtime.h"
 #include "Syscalls/System.h"
 #include "ps2_runtime_macros.h"
@@ -19,19 +20,95 @@
 #define BL3_CACHED_ENV(name) ([]() -> const char * { static const char *const cachedValue = std::getenv(name); return cachedValue; }())
 
 // Diagnostic input uses the existing PAD override; normal launches retain physical input.
+// Guest VSync count, so diagnostic input can be logged and replayed in game time (independent of host speed).
+// Diagnostic only: read from the input thread without synchronization.
+static PS2Runtime *g_diagnosticRuntime = nullptr;
+static uint32_t diagnosticPadReads() {
+    return g_diagnosticRuntime ? static_cast<uint32_t>(g_diagnosticRuntime->eeScheduler().currentVSyncTick()) : 0u;
+}
+
+// BL3_INPUT_SCRIPT=<file>: lines "<hex buttons> <guest VSyncs>", replayed in game time (independent of host speed).
+static std::jthread startDiagnosticScript() {
+    const char* path = std::getenv("BL3_INPUT_SCRIPT");
+    if (!path) return {};
+    return std::jthread([path = std::string(path)](std::stop_token stop) {
+        std::ifstream input(path);
+        std::vector<std::pair<unsigned, uint32_t>> steps;
+        unsigned buttons; uint32_t reads;
+        while (input >> std::hex >> buttons >> std::dec >> reads) steps.emplace_back(buttons, reads);
+        size_t index = 0;
+        uint32_t start = diagnosticPadReads();
+        if (!steps.empty()) ps2_stubs::setPadOverrideState(static_cast<uint16_t>(steps[0].first), 128, 128, 128, 128);
+        while (!stop.stop_requested() && index < steps.size()) {
+            const uint32_t now = diagnosticPadReads();
+            if (now - start >= steps[index].second) {
+                start = now;
+                if (++index < steps.size()) {
+                    ps2_stubs::setPadOverrideState(static_cast<uint16_t>(steps[index].first), 128, 128, 128, 128);
+                    std::fprintf(stderr, "[pad-script] step=%zu buttons=0x%04x vsync=%u\n", index, steps[index].first, now);
+                }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        std::fprintf(stderr, "[pad-script] done steps=%zu\n", steps.size());
+        ps2_stubs::clearPadOverrideState();
+    });
+}
+
+// Diagnostic only (second line of BL3_INPUT_FILE: "warp <id> <zone> <map> <entrance>").
+// Files the same request as 0x1813A0, the routine doors and story scripts use to
+// change map, so every zone goes through the game's own loader.
+// "mini <id> <kind> <a> <b>" files the request of 0x181000, which story scripts use to
+// start a minigame of MINIGAME.BIN (kinds 1 to 74).
+static void requestDiagnosticStart(bool minigame, unsigned zone, unsigned map, int entrance) {
+    if (!g_diagnosticRuntime) return;
+    uint8_t* ram = g_diagnosticRuntime->memory().getRDRAM();
+    const auto read = [ram](uint32_t a) { uint32_t v; std::memcpy(&v, ram + (a & 0x1fffffcu), 4); return v; };
+    const uint32_t table = read(0x339ba0u), count = read(0x339ba4u) & 0xffffu;
+    for (uint32_t i = 0; i < count; ++i) {
+        uint32_t node = read(table + i * 4u);
+        for (int guard = 0; node && guard < 4096; ++guard, node = read(node + 4u)) {
+            if (read(node + 0x58u) != 9u) continue;
+            uint8_t* state = ram + (read(node + 0x24u) & 0x1fffffcu);
+            if (minigame) {
+                std::memcpy(state + 0x34, &zone, 4);
+                std::memcpy(state + 0x38, &map, 4);
+                std::memcpy(state + 0x3c, &entrance, 4);
+                state[0x30] = 1;
+                std::fprintf(stderr, "[diag-mini] kind=%u a=%u b=%d vsync=%u\n", zone, map, entrance, diagnosticPadReads());
+                return;
+            }
+            std::memcpy(state + 0x20, &zone, 4);
+            std::memcpy(state + 0x28, &map, 4);
+            std::memcpy(state + 0x2c, &entrance, 4);
+            state[0x1c] = 1;
+            std::fprintf(stderr, "[diag-warp] zone=%u map=%u entrance=%d vsync=%u\n", zone, map, entrance, diagnosticPadReads());
+            return;
+        }
+    }
+    std::fprintf(stderr, "[diag-warp] no story state\n");
+}
+
 static std::jthread startDiagnosticInput() {
     const char* path = std::getenv("BL3_INPUT_FILE");
     if (!path) return {};
     return std::jthread([path = std::string(path)](std::stop_token stop) {
-        unsigned previous = 0x10000u;
+        unsigned previous = 0x10000u, lastWarp = 0;
         while (!stop.stop_requested()) {
             std::ifstream input(path);
             unsigned buttons;
             if (input >> std::hex >> buttons && buttons <= 0xffffu) {
                 ps2_stubs::setPadOverrideState(static_cast<uint16_t>(buttons), 128, 128, 128, 128);
                 if (previous != buttons) {
-                    std::fprintf(stderr, "[pad-replay] buttons=0x%04x\n", buttons);
+                    std::fprintf(stderr, "[pad-replay] buttons=0x%04x vsync=%u\n", buttons, diagnosticPadReads());
                     previous = buttons;
+                }
+                std::string word;
+                unsigned id, zone, map;
+                int entrance;
+                if (input >> word >> std::dec >> id >> zone >> map >> entrance && (word == "warp" || word == "mini") && id != lastWarp) {
+                    lastWarp = id;
+                    requestDiagnosticStart(word == "mini", zone, map, entrance);
                 }
             } else {
                 ps2_stubs::clearPadOverrideState();
@@ -200,10 +277,74 @@ static void installHouseCallbacks() {
     }
 }
 
+// Overlay callbacks and switch cases that the generated banks leave out
+// (tools/add_missing_entries.py). They only fill empty table entries.
+#define BL3_BANK(Bank, Address, Symbol) void Symbol(uint8_t*, R5900Context*, PS2Runtime*);
+#include "bank_bindings.inc"
+#undef BL3_BANK
+
+struct BankBinding {
+    PS2Runtime::RecompiledFunction* table;
+    const uint32_t* base;
+    const uint32_t* end;
+    uint32_t address;
+    PS2Runtime::RecompiledFunction function;
+};
+static const BankBinding bankBindings[] = {
+#define BL3_BANK(Bank, Address, Symbol) {bank_##Bank##_g_ps2RecompiledFunctionTable, \
+    &bank_##Bank##_g_ps2RecompiledFunctionTableBase, &bank_##Bank##_g_ps2RecompiledFunctionTableEnd, Address, Symbol},
+#include "bank_bindings.inc"
+#undef BL3_BANK
+};
+
+// BL3_BATTLE_IO_TRACE=1: log the archive reads of BATTLES.ELF (fread 0x18ff30, seek/open callers by ra)
+// and stop at the first memcpy larger than the console's RAM.
+extern const uint32_t bank_BATTLES_g_ps2RecompiledFunctionTableBase;
+extern PS2Runtime::RecompiledFunction bank_BATTLES_g_ps2RecompiledFunctionTable[];
+static PS2Runtime::RecompiledFunction battleRead, battleCopy;
+static void installBattleReadTrace(PS2Runtime& runtime) {
+    if (!std::getenv("BL3_BATTLE_IO_TRACE")) return;
+    const auto slot = [](uint32_t pc) -> PS2Runtime::RecompiledFunction& {
+        return bank_BATTLES_g_ps2RecompiledFunctionTable[(pc - bank_BATTLES_g_ps2RecompiledFunctionTableBase) / 4];
+    };
+    battleRead = slot(0x18ff30u);
+    battleCopy = slot(0x295abcu);
+    runtime.replaceFunction(0x18ff30u, [](uint8_t* rdram, R5900Context* ctx, PS2Runtime* runtime) {
+        if (ctx->pc == 0x18ff30u)
+            std::fprintf(stderr, "[battle-io] read buffer=0x%x size=0x%x count=0x%x handle=0x%x ra=0x%x\n", GPR_U32(ctx, 4),
+                         GPR_U32(ctx, 5), GPR_U32(ctx, 6), GPR_U32(ctx, 7), GPR_U32(ctx, 31));
+        battleRead(rdram, ctx, runtime);
+    });
+    runtime.replaceFunction(0x295abcu, [](uint8_t* rdram, R5900Context* ctx, PS2Runtime* runtime) {
+        if (ctx->pc == 0x295abcu && GPR_U32(ctx, 6) > PS2_RAM_SIZE) {
+            const uint32_t frame = GPR_U32(ctx, 30), file = READ32(frame + 0x14u);
+            std::fprintf(stderr, "[battle-io] bad copy to=0x%x from=0x%x bytes=0x%x ra=0x%x frame=0x%x file=0x%x\n",
+                         GPR_U32(ctx, 4), GPR_U32(ctx, 5), GPR_U32(ctx, 6), GPR_U32(ctx, 31), frame, file);
+            for (uint32_t i = 0; i < 0xc0u; i += 4u)
+                std::fprintf(stderr, "%08x%c", READ32((file & 0x1ffffffu) + i), i % 32u == 28u ? '\n' : ' ');
+            for (uint32_t i = 0; i < 0x200u; i += 4u)
+                std::fprintf(stderr, "%08x%c", READ32(frame + i), i % 32u == 28u ? '\n' : ' ');
+            throw std::runtime_error("BATTLES memcpy larger than RAM");
+        }
+        battleCopy(rdram, ctx, runtime);
+    });
+}
+
+static void installBankBindings() {
+    for (const auto& binding : bankBindings) {
+        if (binding.address < *binding.base || binding.address >= *binding.end || (binding.address & 3u))
+            throw std::runtime_error("Overlay entry outside its code bank");
+        auto& slot = binding.table[(binding.address - *binding.base) / 4];
+        if (!slot) slot = binding.function;
+        else if (slot != binding.function) throw std::runtime_error("Overlay entry already registered");
+    }
+}
+
 static void installSceneStateBindings(PS2Runtime& runtime) {
     installHouseCallbacks();
     installMinigameTimers();
     installKartResourceCases();
+    installBankBindings();
     if (!runtime.hasFunction(0x20e710u))
         runtime.replaceFunction(0x20e710u, attractionReturn);
     if (!kartSlot(0x3f3990u)) kartSlot(0x3f3990u) = kartFromStory;
@@ -265,6 +406,17 @@ static void gameEndOfHeap(uint8_t*, R5900Context* context, PS2Runtime* host) {
     if (host->guestHeapBase() != gameLimit)
         host->configureGuestHeap(gameLimit, 0x01fd0000u);
     SET_GPR_U32(context, 2, gameLimit);
+    context->pc = GPR_U32(context, 31);
+}
+
+static void battleEndOfHeap(uint8_t*, R5900Context* context, PS2Runtime* host) {
+    // BATTLES.ELF: SetupHeap(0x573b98, -1) with the main stack at 0x01ff0000..0x02000000, so sbrk
+    // owns everything up to the stack. Host SDK scratch goes to RAM reserved for the kernel,
+    // below the callback stacks (PS2Runtime::excludeAsyncCallbackStacksAbove).
+    constexpr uint32_t scratchBase = 0x00020000u;
+    if (host->guestHeapBase() != scratchBase)
+        host->configureGuestHeap(scratchBase, 0x00080000u);
+    SET_GPR_U32(context, 2, 0x01ff0000u);
     context->pc = GPR_U32(context, 31);
 }
 
@@ -715,11 +867,76 @@ static int testMinigameTables(const char* path) {
     return 0;
 }
 
+// Runs the original event queue (0x140060) with 0x1cdb10 as its callback, the call that closed
+// the game on zone changes, and checks the three calls it makes and its return to 0x1400a0.
+static std::vector<std::array<uint32_t, 5>> eventCalls;
+static int testEventCallbacks() {
+    auto host = std::make_unique<PS2Runtime>();
+    std::vector<uint8_t> ram(PS2_RAM_SIZE);
+    installFlowBindings(*host);
+    installSceneStateBindings(*host);
+    constexpr uint32_t targets[] = {0x107774u, 0x1077a4u, 0x1077c8u, 0x120048u, 0x142fe0u, 0x1c4230u, 0x1cdb10u, 0x1cdb28u, 0x1cdb34u, 0x1cdb48u,
+                                    0x1f1d30u, 0x1f3aa0u, 0x1f41b0u, 0x1f6e80u, 0x1fa650u};
+    for (const uint32_t target : targets)
+        if (!host->hasFunction(target)) throw std::runtime_error("Unregistered event callback");
+    // MMI exchanges used by BATTLES.ELF (matrix code): even elements swap, odd ones stay.
+    const __m128i halves = _mm_setr_epi16(0, 1, 2, 3, 4, 5, 6, 7), words = _mm_setr_epi32(0, 1, 2, 3);
+    const auto same = [](__m128i a, __m128i b) { return _mm_movemask_epi8(_mm_cmpeq_epi8(a, b)) == 0xffff; };
+    if (!same(PS2_PEXEW(words), _mm_setr_epi32(2, 1, 0, 3)) || !same(PS2_PROT3W(words), _mm_setr_epi32(1, 2, 0, 3)) ||
+        !same(PS2_PEXEH(halves), _mm_setr_epi16(2, 1, 0, 3, 6, 5, 4, 7)))
+        throw std::runtime_error("MMI exchange semantics");
+    const __m128i upper = _mm_setr_epi16(10, 11, 12, 13, 14, 15, 16, 17);
+    if (!same(PS2_PINTH(upper, halves), _mm_setr_epi16(0, 14, 1, 15, 2, 16, 3, 17)))
+        throw std::runtime_error("PINTH semantics");
+    // The R5900 FPU only rounds toward zero; out-of-range values saturate.
+    if (FPU_CVT_W_S(2.75f) != 2 || FPU_CVT_W_S(-2.75f) != -2 || FPU_CVT_W_S(3.0e9f) != INT32_MAX ||
+        FPU_CVT_W_S(-3.0e9f) != INT32_MIN)
+        throw std::runtime_error("CVT.W.S semantics");
+    const auto record = [](uint8_t*, R5900Context* ctx, PS2Runtime*) {
+        eventCalls.push_back({ctx->pc, GPR_U32(ctx, 4), GPR_U32(ctx, 5), GPR_U32(ctx, 6), GPR_U32(ctx, 31)});
+        ctx->pc = GPR_U32(ctx, 31);
+    };
+    for (const auto& binding : bankBindings)
+        if (binding.table[(binding.address - *binding.base) / 4] != binding.function)
+            throw std::runtime_error("Overlay entry not installed");
+    for (const uint32_t callee : {0x126668u, 0x1270d8u, 0x1cd1d0u}) host->replaceFunction(callee, record);
+
+    constexpr uint32_t queue = 0xa00000u, slots = 0xa00100u, node = 0xa00200u, object = 0x896730u;
+    constexpr uint32_t stack = 0x1fbfe00u, finish = 0x140300u;
+    const auto store = [&](uint32_t address, uint32_t value) { std::memcpy(ram.data() + address, &value, 4); };
+    store(queue, slots);
+    store(slots + 8u, node);
+    store(node + 4u, 0x1cdb10u);
+    store(node + 8u, object);
+    R5900Context context{};
+    auto* ctx = &context;
+    ctx->pc = 0x140060u;
+    SET_GPR_U32(ctx, 4, queue);
+    SET_GPR_U32(ctx, 16, 0x1234u);
+    SET_GPR_U32(ctx, 29, stack);
+    SET_GPR_U32(ctx, 31, finish);
+    host->lookupFunction(ctx->pc)(ram.data(), ctx, host.get());
+
+    // 0x1cdb10 runs with the queue's 0x40-byte frame and its own 0x60-byte frame.
+    constexpr uint32_t local = stack - 0x40u - 0x60u + 0x20u;
+    if (eventCalls.size() != 3 || eventCalls[0][0] != 0x126668u || eventCalls[0][1] != local ||
+        eventCalls[0][4] != 0x1cdb28u || eventCalls[1][0] != 0x1270d8u || eventCalls[1][1] != local ||
+        eventCalls[1][2] != object + 0x1f0u || eventCalls[1][4] != 0x1cdb34u ||
+        eventCalls[2] != std::array<uint32_t, 5>{0x1cd1d0u, object, local, 9u, 0x1cdb48u})
+        throw std::runtime_error("Invalid calls from 0x1cdb10");
+    if (ctx->pc != finish || GPR_U32(ctx, 29) != stack || GPR_U32(ctx, 16) != 0x1234u)
+        throw std::runtime_error("Event queue did not return after 0x1cdb10");
+    std::cout << "Event queue: 0x1cdb10 call, return to 0x1400a0, 15 callback entries and "
+              << std::size(bankBindings) << " overlay entries passed.\n";
+    return 0;
+}
+
 int main(int argc, char** argv) {
     try {
         if (argc == 3 && std::string_view(argv[1]) == "--test-house") return testHouseCallbacks(argv[2]);
         if (argc == 3 && std::string_view(argv[1]) == "--test-minigames") return testMinigameTables(argv[2]);
         if (argc == 2 && std::string_view(argv[1]) == "--test-interrupts") return testInterruptMask();
+        if (argc == 2 && std::string_view(argv[1]) == "--test-events") return testEventCallbacks();
         const auto executable = std::filesystem::absolute(argv[0]);
         const auto data = executable.parent_path() / "data";
         std::filesystem::path project;
@@ -765,6 +982,8 @@ int main(int argc, char** argv) {
         for (char& c : initialName) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
         if (initialName == "BATTLES.ELF") {
             runtime.replaceFunction(0x002a90c8u, loadExecProgram);
+            runtime.replaceFunction(0x002a0000u, battleEndOfHeap);
+            installBattleReadTrace(runtime);
         }
         if (initialName != "BATTLES.ELF") {
         // 0x112308 is the game's exec(path, argc, argv) wrapper that ends in LoadExecPS2 (0x108ce0).
@@ -801,6 +1020,9 @@ int main(int argc, char** argv) {
         runtime.replaceFunction(0x0010c3f0u, registerRpc);
         runtime.replaceFunction(0x0010ff08u, sdkService<ps2_stubs::sceSifInitIopHeap>);
         runtime.replaceFunction(0x0010ff90u, sdkService<ps2_stubs::sceSifAllocIopHeap>);
+        // Without these two the sound code never gave its banks back and IOP memory filled up after ~38 map changes.
+        runtime.replaceFunction(0x00110080u, sdkService<ps2_stubs::sceSifFreeSysMemory>);
+        runtime.replaceFunction(0x001100f8u, sdkService<ps2_stubs::sceSifFreeIopHeap>);
         runtime.replaceFunction(0x001105e8u, sdkService<ps2_stubs::sceSifLoadFileReset>);
         runtime.replaceFunction(0x00110c30u, loadModule);
         runtime.replaceFunction(0x001111b8u, sdkService<ps2_stubs::sceSifResetIop>);
@@ -828,6 +1050,8 @@ int main(int argc, char** argv) {
         paths.mcRoot = executable.parent_path() / "saves";
         PS2Runtime::setIoPaths(paths);
         auto diagnosticInput = startDiagnosticInput();
+        g_diagnosticRuntime = &runtime;
+        auto diagnosticScript = startDiagnosticScript();
         runtime.run();
         shutdownOriginalSpu2();
         }  // The window, GPU and audio close here, before LoadExecPS2 starts the next program.

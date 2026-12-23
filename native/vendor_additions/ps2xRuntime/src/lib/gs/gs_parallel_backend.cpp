@@ -19,9 +19,13 @@
 #include <iomanip>
 #include <iostream>
 #include <mutex>
+#include "runtime/ps2_present_sync.h"
 #include <sstream>
 #include <stdexcept>
 #include <utility>
+#include <condition_variable>
+#include <deque>
+#include <thread>
 
 #ifndef BL3_CACHED_ENV
 // Environment lookups are expensive on Windows (CRT lock + linear scan) and several sit on per-command,
@@ -386,9 +390,71 @@ namespace
             fence->wait();
         }
 
+        // Early submission: paraLLEl-GS only records and submits the batched primitives at a flush, which the game
+        // triggers with FINISH at the end of each frame. The GPU then shades the whole frame while the VU/EE wait on
+        // that FINISH. Flushing every few milliseconds of emulated drawing lets the GPU shade the earlier part of the
+        // frame while the VU is still producing the rest. A flush only ends the current batch and submits it (it is
+        // what FINISH, LABEL and readbacks already do), so results do not change; FINISH still waits for all of it.
+        // BL3_PGS_EARLY_FLUSH_US sets the interval in microseconds (off by default: 2, 8 and 16 ms all measured slower in the lobby).
+        uint64_t lastFlushTicks = 0;
+        static uint64_t nowNs()
+        {
+            return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                std::chrono::steady_clock::now().time_since_epoch()).count());
+        }
+        void maybeEarlyFlush()
+        {
+            static const uint64_t intervalTicks = [] {
+                const char *value = std::getenv("BL3_PGS_EARLY_FLUSH_US");
+                const long long us = value ? std::atoll(value) : 0;
+                return us <= 0 ? uint64_t(0) : uint64_t(us) * 1000u;
+            }();
+            if (intervalTicks == 0)
+                return;
+            const uint64_t ticks = nowNs();
+            if (lastFlushTicks == 0)
+            {
+                lastFlushTicks = ticks;
+                return;
+            }
+            if (ticks - lastFlushTicks < intervalTicks)
+                return;
+            lastFlushTicks = ticks;
+            gs.flush();
+            ++earlyFlushes;
+        }
+        uint64_t earlyFlushes = 0;
+
+        // CSR.FINISH is raised when the GS command stream reaches the FINISH register, after the batch is
+        // flushed (submitted) in order. Waiting for the host GPU to complete it is not needed for anything the
+        // guest can observe: map_vram_read and LOCAL->HOST transfers synchronize their own readbacks, and
+        // scanout copies are queued behind this work on the same queue. Not waiting lets the GPU shade frame N
+        // while the EE/VU1 build frame N+1 (as PCSX2's hardware renderers do). BL3_FINISH_WAIT_GPU=1 restores
+        // the host GPU wait at every FINISH.
+        static bool finishWaitsGpu()
+        {
+            static const bool wait = [] {
+                const char *value = std::getenv("BL3_FINISH_WAIT_GPU");
+                return value && value[0] == '1';
+            }();
+            return wait;
+        }
+
         bool on_finish(uint64_t) override
         {
-            if (perfEnabled())
+            if (!finishWaitsGpu())
+            {
+                const auto start = perfEnabled() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+                gs.flush();
+                if (perfEnabled())
+                {
+                    const auto flushed = std::chrono::steady_clock::now();
+                    finishFlushNs += std::chrono::duration_cast<std::chrono::nanoseconds>(flushed - start).count();
+                    finishNs += std::chrono::duration_cast<std::chrono::nanoseconds>(flushed - start).count();
+                    ++finishes;
+                }
+            }
+            else if (perfEnabled())
             {
                 const auto start = std::chrono::steady_clock::now();
                 gs.flush();
@@ -405,6 +471,7 @@ namespace
                 gs.flush();
                 waitForFinish();
             }
+            lastFlushTicks = nowNs();
             priv.csr.fetch_or(2);
             return false;
         }
@@ -417,6 +484,202 @@ namespace
             return false;
         }
 
+
+        // ------------------------------------------------------------ GS command thread (BL3_GS_THREAD)
+        // GIF packets, raw register writes and IMAGE uploads are copied into a FIFO and executed in order on a
+        // dedicated thread, so the VU1 worker (XGKICK) and the EE (PATH2/3) do not run paraLLEl-GS's CPU side
+        // nor wait for FINISH's GPU fence. Everything that observes GS results drains the FIFO first: the
+        // methods below, and PS2Memory::gsQueueDrain at CSR/SIGLBLID reads and writes, GS->host transfers,
+        // sceGsSyncPath, direct HLE GS access and presentation latching. BL3_GS_THREAD=0 disables it.
+        // Commands are packed one after another (header, payload padded to 16 bytes) into one buffer that the
+        // command thread takes whole. A story frame has about 9,000 GIF packets, so waking the thread for each of
+        // them costs more than it saves: it is woken every kWakeBytes, by a drain, or by its own short timeout.
+        enum class CommandKind : uint32_t { Gif, Register, Image, Vif1Done };
+        struct alignas(16) CommandHeader
+        {
+            CommandKind kind;
+            uint32_t target; // GIF path or GS register
+            uint32_t size;
+            uint32_t reserved;
+            uint64_t value;
+            uint64_t reserved2;
+        };
+        static constexpr size_t kWakeBytes = 64u * 1024u;
+        static constexpr size_t kMaxPendingBytes = 32u * 1024u * 1024u;
+        static bool threadEnabled()
+        {
+            static const bool enabled = [] {
+                // On by default. With commands handed over in batches the zones gain 11-24 % (Red Zone 34.5 -> 41
+                // VSync/s); waking the thread for every packet used to cancel that gain. BL3_GS_THREAD=0: off.
+                const char *value = std::getenv("BL3_GS_THREAD");
+                return !(value && value[0] == '0');
+            }();
+            return enabled;
+        }
+        std::mutex queueMutex;
+        std::condition_variable queueCv, idleCv;
+        std::vector<uint8_t> pending;
+        bool drainRequested = false;
+        bool commandRunning = false, stopThread = false;
+        std::thread commandThread;
+        std::thread::id commandThreadId;
+        inline static ParallelBackend *s_active = nullptr;
+
+        void enqueue(CommandKind kind, uint32_t target, uint64_t value, const uint8_t *data, uint32_t size)
+        {
+            const CommandHeader header{kind, target, size, 0u, value, 0u};
+            bool wake = false;
+            {
+                std::unique_lock<std::mutex> guard(queueMutex);
+                if (pending.size() >= kMaxPendingBytes)
+                    idleCv.wait(guard, [this] { return pending.size() < kMaxPendingBytes; });
+                const size_t before = pending.size();
+                const auto *bytes = reinterpret_cast<const uint8_t *>(&header);
+                pending.insert(pending.end(), bytes, bytes + sizeof(header));
+                if (size)
+                {
+                    pending.insert(pending.end(), data, data + size);
+                    pending.resize((pending.size() + 15u) & ~size_t(15u));
+                }
+                wake = before < kWakeBytes && pending.size() >= kWakeBytes;
+                if (kind == CommandKind::Vif1Done)
+                    wake = drainRequested = true; // end of the frame's chain: no batching delay
+            }
+            if (wake)
+                queueCv.notify_one();
+        }
+
+        void commandLoop()
+        {
+            std::vector<uint8_t> batch;
+            for (;;)
+            {
+                {
+                    std::unique_lock<std::mutex> guard(queueMutex);
+                    batch.clear();
+                    commandRunning = false;
+                    if (pending.empty())
+                    {
+                        drainRequested = false;
+                        idleCv.notify_all();
+                    }
+                    while (!stopThread && pending.size() < kWakeBytes && !(drainRequested && !pending.empty()))
+                        if (queueCv.wait_for(guard, std::chrono::milliseconds(1)) == std::cv_status::timeout &&
+                            !pending.empty())
+                            break;
+                    if (pending.empty() && stopThread)
+                        return;
+                    batch.swap(pending);
+                    commandRunning = true;
+                    idleCv.notify_all(); // room for a producer waiting at kMaxPendingBytes
+                }
+                for (size_t at = 0; at < batch.size();)
+                {
+                    CommandHeader header;
+                    std::memcpy(&header, batch.data() + at, sizeof(header));
+                    const uint8_t *data = batch.data() + at + sizeof(header);
+                    at += sizeof(header) + ((size_t(header.size) + 15u) & ~size_t(15u));
+                    try
+                    {
+                        switch (header.kind)
+                        {
+                        case CommandKind::Gif:
+                            processGifNow(header.target, data, header.size);
+                            break;
+                        case CommandKind::Register:
+                            writeRegisterRawNow(uint8_t(header.target), header.value);
+                            break;
+                        case CommandKind::Image:
+                            uploadImageNow(data, header.size);
+                            break;
+                        case CommandKind::Vif1Done:
+                            g_onVif1DmaConsumed();
+                            break;
+                        }
+                    }
+                    catch (const std::exception &error)
+                    {
+                        std::cerr << "[pgs:thread] command failed: " << error.what() << std::endl;
+                    }
+                }
+            }
+        }
+
+        void drainQueue()
+        {
+            if (!commandThread.joinable() || std::this_thread::get_id() == commandThreadId)
+                return;
+            std::unique_lock<std::mutex> guard(queueMutex);
+            while (!pending.empty() || commandRunning)
+            {
+                drainRequested = true;
+                queueCv.notify_one();
+                idleCv.wait(guard);
+            }
+        }
+
+        static void drainActive()
+        {
+            if (s_active)
+                s_active->drainQueue();
+        }
+
+        void startCommandThread()
+        {
+            if (!threadEnabled())
+                return;
+            commandThread = std::thread([this] { commandLoop(); });
+            commandThreadId = commandThread.get_id();
+            s_active = this;
+            g_gsRasterQueueDrain = &ParallelBackend::drainActive;
+            g_gsRaiseVif1AfterQueue = [] { s_active->enqueue(CommandKind::Vif1Done, 0u, 0u, nullptr, 0u); };
+            std::cerr << "[pgs] GS command thread on (BL3_GS_THREAD=0 disables it)" << std::endl;
+        }
+
+        void stopCommandThread()
+        {
+            if (!commandThread.joinable())
+                return;
+            drainQueue();
+            g_gsRasterQueueDrain = nullptr;
+            g_gsRaiseVif1AfterQueue = nullptr;
+            s_active = nullptr;
+            {
+                std::lock_guard<std::mutex> guard(queueMutex);
+                stopThread = true;
+            }
+            queueCv.notify_all();
+            commandThread.join();
+        }
+
+    public:
+        void ProcessGIF(uint32_t path, const uint8_t *data, uint32_t size) override
+        {
+            if (path < 1 || path > 3 || size % 16)
+                throw std::invalid_argument("parallel-gs: invalid GIF path or size");
+            if (!data || !size)
+                return;
+            if (!commandThread.joinable())
+                return processGifNow(path, data, size);
+            enqueue(CommandKind::Gif, path, 0u, data, size);
+        }
+
+        void WriteRegisterRaw(uint8_t addr, uint64_t value) override
+        {
+            if (!commandThread.joinable())
+                return writeRegisterRawNow(addr, value);
+            enqueue(CommandKind::Register, addr, value, nullptr, 0u);
+        }
+
+        void UploadImage(const uint8_t *data, uint32_t size) override
+        {
+            if (!data)
+                return;
+            if (!commandThread.joinable())
+                return uploadImageNow(data, size);
+            enqueue(CommandKind::Image, 0u, 0u, data, size);
+        }
+    private:
     public:
         explicit ParallelBackend(GSRegisters &registers) : priv(registers)
         {
@@ -448,10 +711,19 @@ namespace
                       << " backbuffer_promotion=" << (std::getenv("BL3_PGS_BACKBUFFER_PROMOTION") ? 1 : 0)
                       << std::endl;
             gs.set_signal_interface(this);
+            if (std::getenv("BL3_PGS_TIMESTAMPS"))
+            {
+                // Diagnostic: GPU time per paraLLEl-GS stage, appended to [pgs:perf] as gpu_*_ms.
+                ParallelGS::DebugMode debug{};
+                debug.timestamps = true;
+                gs.set_debug_mode(debug);
+            }
+            startCommandThread();
         }
 
         ~ParallelBackend() override
         {
+            stopCommandThread();
             Lock lock(mutex);
             gs.flush();
             vk.device.wait_idle();
@@ -464,6 +736,7 @@ namespace
 
         void Initialize(uint8_t *vram, uint32_t size) override
         {
+            drainQueue();
             Lock lock(mutex);
             if (!vram || size < VramSize)
                 throw std::invalid_argument("parallel-gs requires 4 MiB initial VRAM");
@@ -473,6 +746,7 @@ namespace
 
         void Reset() override
         {
+            drainQueue();
             Lock lock(mutex);
             gs.flush();
             vk.device.wait_idle();
@@ -484,11 +758,9 @@ namespace
             transfer = {};
         }
 
-        void ProcessGIF(uint32_t path, const uint8_t *data, uint32_t size) override
+        void processGifNow(uint32_t path, const uint8_t *data, uint32_t size)
         {
             Lock lock(mutex);
-            if (path < 1 || path > 3 || size % 16)
-                throw std::invalid_argument("parallel-gs: invalid GIF path or size");
             if (!data || !size)
                 return;
             // Two clock reads per GIF packet are expensive when thousands of
@@ -506,13 +778,14 @@ namespace
             observeGIF(path, data, size);
             gs.gif_transfer(path, data, size);
             traceGifPath(path, data, size, stateBeforeReset, gs.get_gif_path(path));
+            maybeEarlyFlush();
             if (measureGif)
                 gifNs += std::chrono::duration_cast<std::chrono::nanoseconds>(
                              std::chrono::steady_clock::now() - start).count();
             ++gifPackets;
         }
 
-        void WriteRegisterRaw(uint8_t addr, uint64_t value) override
+        void writeRegisterRawNow(uint8_t addr, uint64_t value)
         {
             Lock lock(mutex);
             const bool measure = perfEnabled();
@@ -563,7 +836,7 @@ namespace
             throw std::logic_error("parallel-gs requires raw transfer registers");
         }
 
-        void UploadImage(const uint8_t *data, uint32_t size) override
+        void uploadImageNow(const uint8_t *data, uint32_t size)
         {
             Lock lock(mutex);
             if (!data || transfer.direction != 0)
@@ -588,6 +861,7 @@ namespace
 
         void Flush() override
         {
+            drainQueue();
             Lock lock(mutex);
             gs.flush();
         }
@@ -599,6 +873,7 @@ namespace
 
         void Sync(GSSyncReason reason) override
         {
+            drainQueue();
             Lock lock(mutex);
             if (reason == GSSyncReason::Finish)
             {
@@ -617,6 +892,7 @@ namespace
         {
             std::lock_guard<std::mutex> presentLock(presentMutex);
             std::unique_lock<std::recursive_mutex> lock(mutex);
+            presentLatchOwnsGs(); // the VU worker may go on: nothing runs on the GS until this lock is released
             Util::register_thread_index(0);
             const bool measure = perfEnabled();
             const auto start = measure ? std::chrono::steady_clock::now()
@@ -778,12 +1054,26 @@ namespace
                           << " finish_n=" << finishes << " finish_ms=" << finishNs / 1e6
                           << " finish_flush_ms=" << finishFlushNs / 1e6
                           << " finish_idle_ms=" << finishIdleNs / 1e6
+                          << " early_flushes=" << earlyFlushes
                           << " readbacks=" << readbacks << '\n';
+            if (measure && std::getenv("BL3_PGS_TIMESTAMPS") && presents % 10u == 0u)
+            {
+                static const char *const names[] = {"sync_host", "copy_vram", "palette", "tex_upload",
+                                                    "tri_setup", "binning", "shading", "readback", "vsync"};
+                auto stats = gs.consume_flush_stats();
+                std::cerr << "[pgs:gpu] presents=" << presents;
+                for (int i = 0; i < int(ParallelGS::TimestampType::Count); ++i)
+                    std::cerr << " gpu_" << names[i] << "_ms="
+                              << gs.get_accumulated_timestamps(ParallelGS::TimestampType(i)) * 1e3;
+                std::cerr << " prims=" << stats.num_primitives << " rps=" << stats.num_render_passes
+                          << " copies=" << stats.num_copies << " palettes=" << stats.num_palette_updates << '\n';
+            }
             return frame;
         }
 
         uint32_t ReadVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y) const override
         {
+            const_cast<ParallelBackend *>(this)->drainQueue();
             Lock lock(mutex);
             auto *mapped = const_cast<uint8_t *>(static_cast<const uint8_t *>(gs.map_vram_read(0, VramSize)));
             ++readbacks;
@@ -792,6 +1082,7 @@ namespace
 
         void WriteVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y, uint32_t value) override
         {
+            drainQueue();
             Lock lock(mutex);
             gs.map_vram_read(0, VramSize); // Preserve untouched pixels and packed-format lanes.
             auto *mapped = static_cast<uint8_t *>(gs.map_vram_write(0, VramSize));
@@ -802,6 +1093,7 @@ namespace
 
         void SnapshotVram(std::vector<uint8_t> &out) const override
         {
+            const_cast<ParallelBackend *>(this)->drainQueue();
             Lock lock(mutex);
             auto *mapped = static_cast<const uint8_t *>(gs.map_vram_read(0, VramSize));
             ++readbacks;
@@ -810,6 +1102,7 @@ namespace
 
         bool ClearFramebuffer(const GSContext &context, uint32_t rgba) override
         {
+            drainQueue();
             Lock lock(mutex);
             const bool measure = perfEnabled();
             const auto start = measure ? std::chrono::steady_clock::now()
@@ -844,6 +1137,7 @@ namespace
 
         uint32_t ConsumeLocalToHostBytes(uint8_t *dst, uint32_t maxBytes) override
         {
+            drainQueue();
             Lock lock(mutex);
             if (!dst)
                 return 0;
@@ -863,6 +1157,7 @@ namespace
 
         GSTransferSnapshot GetTransferSnapshot() const override
         {
+            const_cast<ParallelBackend *>(this)->drainQueue();
             Lock lock(mutex);
             return transfer;
         }

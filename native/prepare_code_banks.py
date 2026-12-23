@@ -59,7 +59,10 @@ def resolver_source(modules, bank_names, original):
                          f'extern const uint32_t bank_{name}_g_ps2RecompiledFunctionTableEnd;',
                          f'extern PS2Runtime::RecompiledFunction bank_{name}_g_ps2RecompiledFunctionTable[];']
     code = ['#include "game_code_banks.h"', '#include <atomic>', '#include <cstring>',
-            '#include <iostream>'] + declarations
+            '#include <iostream>', '#include <algorithm>'] + declarations
+    overlays = [Path(m['source']).stem for m in modules]
+    code += ['// Every overlay loads above the main ELF: calls into main code skip the overlay scan.',
+             'static const uint32_t lowestOverlayAddress = std::min({' + ', '.join(f'bank_{n}_g_ps2RecompiledFunctionTableBase' for n in overlays) + '});']
     code += ['void installBattleSdkBindings();',
              'namespace { std::atomic<bool> battlesActive{false}; }',
              f'uint32_t gameCodeBankCount() {{ return {len(bank_names)}u; }}',
@@ -82,7 +85,7 @@ def resolver_source(modules, bank_names, original):
              '    if (address >= bank_BATTLES_g_ps2RecompiledFunctionTableBase && address < bank_BATTLES_g_ps2RecompiledFunctionTableEnd && !(address & 3u))',
              '      return &bank_BATTLES_g_ps2RecompiledFunctionTable[(address-bank_BATTLES_g_ps2RecompiledFunctionTableBase)/4];',
              '    return nullptr; // An absent battle entry must never execute main-ELF code.',
-             '  }', '  if (!ram || (address & 3u)) return nullptr;']
+             '  }', '  if (address < lowestOverlayAddress || !ram || (address & 3u)) return nullptr;']
     fingerprints = set()
     for module in modules:
         name = Path(module['source']).stem

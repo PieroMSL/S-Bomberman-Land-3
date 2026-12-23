@@ -22,16 +22,26 @@ MINIGAME_SWITCHES = (
 )
 
 
-def minigame_map(mapping, elf):
+# The inner switch (0x3fba84) is inside the first case of the outer one.
+A314_SWITCHES = (
+    (0x3FBA30, 0x3FBA5C, 0x3FBB7C, 0x469700, 14),
+    (0x3FBA30, 0x3FBA8C, 0x3FBB7C, 0x4696E0, 6),
+)
+SWITCH_MAPS = {"MINIGAME": (0x3B8180, MINIGAME_SWITCHES),
+               "A314": (0x3F8E80, A314_SWITCHES)}
+
+
+def switch_map(mapping, elf, name):
+    expected_base, switches = SWITCH_MAPS[name]
     data = Path(elf).read_bytes()
     phoff = struct.unpack_from('<I', data, 28)[0]
     segment, offset, base = struct.unpack_from('<III', data, phoff)
-    if segment != 1 or base != 0x3B8180:
-        raise ValueError('Unexpected MINIGAME ELF layout')
+    if segment != 1 or base != expected_base:
+        raise ValueError(f'Unexpected {name} ELF layout')
     with mapping.open(newline='') as src:
         rows = list(csv.DictReader(src))
     by_start = {int(row['Start'], 16): row for row in rows}
-    for owner, first, end, table, count in MINIGAME_SWITCHES:
+    for owner, first, end, table, count in switches:
         row = by_start[owner]
         targets = struct.unpack_from(f'<{count}I', data, offset + table - base)
         if (int(row['End'], 16) not in (first, end) or end not in by_start
@@ -60,8 +70,8 @@ def main():
         mapping = ROOT / f'native/analysis/overlay_maps/{name}.elf.csv'
         if not mapping.is_file():
             raise ValueError('Missing disassembly map: ' + str(mapping))
-        if name == 'MINIGAME':
-            mapping = minigame_map(mapping, module['analysis_elf'])
+        if name in SWITCH_MAPS:
+            mapping = switch_map(mapping, module['analysis_elf'], name)
         config = ROOT / f'native/analysis/{name}.toml'
         output = ROOT / f'native/generated/overlays/{name}'
         values = dict(input=module['analysis_elf'], output=str(output), ghidra_output=str(mapping))
@@ -70,8 +80,12 @@ def main():
                   'patch_syscalls = false', 'patch_cop0 = false', 'patch_cache = false', 'stubs = []', 'skip = []']
         # Functions reached only through pointers, recovered by scanning the overlay's data.
         entries = ROOT / f'native/analysis/overlay_entries/{name}.txt'
-        if entries.is_file():
-            lines.append('entry_points = ' + json.dumps(entries.read_text().split()))
+        points = entries.read_text().split() if entries.is_file() else []
+        if name == 'A314':
+            # The first case restores ra in its branch delay slot and skips LD.
+            points.append('0x3fbb80')
+        if points:
+            lines.append('entry_points = ' + json.dumps(points))
         config.write_text('\n'.join(lines) + '\n')
         log = ROOT / f'reports/native_overlay_{name}.log'
         with log.open('w', encoding='utf-8') as stream:

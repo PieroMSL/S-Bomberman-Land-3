@@ -2,7 +2,8 @@ import random
 import struct
 import unittest
 from digtool import compress, decompress, repack, entries
-from main_font import address4, address32, indices_to_upload, upload_to_indices
+from build_localized_folder import SI_NO, YES_NO, translate_executable
+from main_font import SHARED_FONTS, shared_group, address4, address32, indices_to_upload, upload_to_indices
 from main_patch import encode, replace_resources
 from dig_inspect import resources
 
@@ -43,6 +44,20 @@ class MainPatchTests(unittest.TestCase):
                          [450, 0x8100, 239, 0x8001, 451, 0x8000])
         with self.assertRaises(ValueError):
             encode('á', {})
+
+    def test_shared_fonts_start_latin_at_the_same_number(self):
+        for group, start in SHARED_FONTS.items():
+            for block, font_id in group:
+                self.assertEqual(shared_group('CDDATA', block, font_id), (group, start))
+        self.assertEqual(shared_group('CDDATA0', 3, 3), (((3, 3),), None))
+
+    def test_executable_answers_keep_their_size(self):
+        data = b'x' * 8 + YES_NO * 6 + b'y' * 8
+        patched = translate_executable(data, {})
+        self.assertEqual(len(patched), len(data))
+        self.assertEqual(patched.count(SI_NO), 6)
+        with self.assertRaises(ValueError):
+            translate_executable(patched, {})
 
 
 if __name__ == '__main__':

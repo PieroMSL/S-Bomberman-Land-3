@@ -1,6 +1,6 @@
 import struct
 import unittest
-from digtool import decompress, entries
+from digtool import compress, decompress, entries
 from dig_inspect import resources
 from main_messages import build_table, decode, message_table, font_map
 
@@ -26,7 +26,9 @@ class DigTests(unittest.TestCase):
         packed = struct.pack('<3I3H4H', 2, 12, 18, *words[0], *words[1])
         self.assertEqual(build_table(words), packed)
         self.assertEqual([r['words'] for r in message_table(packed)], words)
-        self.assertEqual(decode(words[1], {25: 'く'}), ('<8100:00EF>く<END>', 0))
+        # 8100 takes no argument: the disc has it right before the end code, and 8101 before the first letter of a word.
+        self.assertEqual(decode(words[1], {239: 'の', 25: 'く'}), ('<8100>のく<END>', 0))
+        self.assertEqual(decode([0x8100, 0x8000], {}), ('<8100><END>', 0))
         with self.assertRaises(ValueError):
             message_table(packed[:-2])
         with self.assertRaises(ValueError):
@@ -40,6 +42,13 @@ class DigTests(unittest.TestCase):
             decompress(tokens([0]), 1)
         with self.assertRaises(ValueError):
             decompress(b'\x01', 2)
+
+    def test_compressor_never_uses_unwritten_dictionary_entries(self):
+        # The game keeps the dictionary of the previous block, so such a reference decodes to garbage.
+        data = bytes(40) + b'abcabcabc' * 9 + bytes(range(256)) + bytes(40)
+        self.assertEqual(decompress(compress(data), len(data)), data)
+        with self.assertRaisesRegex(ValueError, 'unwritten'):
+            decompress(bytes(8), 8)
 
     def test_outer_index_bounds(self):
         data = bytearray(4096)

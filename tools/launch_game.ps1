@@ -5,6 +5,8 @@
     [switch]$NoVuWorker,
     [switch]$NoVuAotStatic,
     [ValidateSet(1,2,4,8)][int]$Ssaa = 4,
+    [ValidateSet('ja','es')][string]$Idioma = 'ja',
+    [switch]$SinFiltro,
     [ValidateRange(0, 600)][int]$MaxSeconds = 0
 )
 $ErrorActionPreference = 'Stop'
@@ -74,6 +76,7 @@ try {
         vu_worker = -not $NoVuWorker
         vu_aot_static = -not $NoVuAotStatic
         ssaa = $Ssaa
+        filter = -not $SinFiltro
     }
     Write-Host 'Bomberman Land 3 - ISO japonesa original'
     Write-Host "EXE: $binary"
@@ -93,6 +96,8 @@ try {
     $env:BL3_VU_AOT_STATIC = if ($NoVuAotStatic) { '0' } else { '1' }
     # paraLLEl-GS super-sampling. 4x by default: fixed-route lobby measures 22 VSync/s at 1x, 2x and 4x (VU1-bound).
     $env:BL3_PGS_SSAA = [string]$Ssaa
+    # Sharper picture and more vivid colours, drawn by the GPU. F9 switches it while playing; -SinFiltro starts without it.
+    $env:BL3_PRESENT_FILTER = if ($SinFiltro) { '0' } else { '1' }
     if ($Diagnostics) {
         $env:BL3_TRACE = '1'
         $env:BL3_PAD_AUDIT = '1'
@@ -102,7 +107,13 @@ try {
     Copy-SaveSnapshot
     $stdout = Join-Path $runDirectory 'stdout.log'
     $stderr = Join-Path $runDirectory 'stderr.log'
-    $game = Start-Process -FilePath $binary -ArgumentList ('"' + $elf + '" "' + $iso + '"') -WorkingDirectory $projectRoot -PassThru -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+    # The game reads its files from the folder of the ELF. The Spanish folder is made by tools/build_localized_folder.py.
+    $gameElf = $elf
+    if ($Idioma -eq 'es') {
+        $gameElf = Join-Path $projectRoot 'work/localized/es/SLPM_626.43'
+        if (-not (Test-Path -LiteralPath $gameElf)) { throw 'Falta el juego en espanol. Sigue native/localization/TRADUCCION.md para crearlo.' }
+    }
+    $game = Start-Process -FilePath $binary -ArgumentList ('"' + $gameElf + '" "' + $iso + '"') -WorkingDirectory $projectRoot -PassThru -RedirectStandardOutput $stdout -RedirectStandardError $stderr
     $record.pid = $game.Id
     $record | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $runDirectory 'launch.json') -Encoding UTF8
     Set-Content -LiteralPath (Join-Path $projectRoot 'reports/latest_run.txt') -Value $runDirectory -Encoding UTF8

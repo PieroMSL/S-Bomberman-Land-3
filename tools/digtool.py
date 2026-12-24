@@ -5,8 +5,10 @@ Original files are read only. Sizes in the outer index are 2048-byte sectors.
 """
 from __future__ import annotations
 import argparse
+from concurrent.futures import ProcessPoolExecutor
 import hashlib
 import json
+import os
 import struct
 from pathlib import Path
 
@@ -18,7 +20,9 @@ HEADER_SECTORS = {'CDDATA.DIG': 10, 'CDDATA0.DIG': 1, 'CDDATA1.DIG': 4,
 def decompress(data: bytes, output_size: int) -> bytes:
     if not 0 < output_size <= 512 * 1024 * 1024:
         raise ValueError('invalid decompressed size')
-    history = [[0] * 32 for _ in range(256)]
+    # The game clears the 256 cursors but not the dictionary (0x12a010), so an entry that this block has
+    # not written holds a position left by the previous block. None marks those entries.
+    history = [[None] * 32 for _ in range(256)]
     cursors = [0] * 256
     output = bytearray()
     context = 0
@@ -35,6 +39,8 @@ def decompress(data: bytes, output_size: int) -> bytes:
         else:
             source = history[context][token >> 3]
             length = (token & 7) + 1
+            if source is None:
+                raise ValueError(f'reference to an unwritten dictionary entry at output {start:#x}')
             if start + length > output_size or source >= start:
                 raise ValueError(f'invalid dictionary reference at output {start:#x}')
             for i in range(length):
@@ -47,7 +53,7 @@ def decompress(data: bytes, output_size: int) -> bytes:
 
 def compress(data: bytes) -> bytes:
     """Encode the exact 9-bit context dictionary stream, including overlapping copies."""
-    history = [[0] * 32 for _ in range(256)]
+    history = [[None] * 32 for _ in range(256)]  # only entries written by this block may be used
     cursors = [0] * 256
     context = 0
     output = bytearray()
@@ -55,8 +61,8 @@ def compress(data: bytes) -> bytes:
     while position < len(data):
         length, selected = 0, 0
         for index, source in enumerate(history[context]):
-            if source >= position:
-                continue
+            if source is None:
+                break  # entries are written in order, so the rest are unwritten too
             matched = 0
             while matched < 8 and position + matched < len(data) and data[source + matched] == data[position + matched]:
                 matched += 1
@@ -81,6 +87,24 @@ def compress(data: bytes) -> bytes:
     return bytes(output)
 
 
+def encode_block(data: bytes) -> bytes:
+    data += bytes(-len(data) % SECTOR)
+    encoded = compress(data)
+    if decompress(encoded, len(data)) != data:
+        raise ValueError('compressed replacement verification failed')
+    return encoded
+
+
+def encode_blocks(replacements: dict[int, bytes]) -> dict[int, bytes]:
+    if any(not data for data in replacements.values()):
+        raise ValueError('empty block replacement')
+    if len(replacements) < 4:
+        return {index: encode_block(data) for index, data in replacements.items()}
+    # Leave some cores free: compressing every translated block takes minutes on one.
+    with ProcessPoolExecutor(max(1, (os.cpu_count() or 2) * 3 // 4)) as pool:
+        return dict(zip(replacements, pool.map(encode_block, replacements.values())))
+
+
 def repack(data: bytes, header_sectors: int, replacements: dict[int, bytes]) -> bytes:
     rows = entries(data, header_sectors)
     by_index = {row['index']: row for row in rows}
@@ -88,6 +112,7 @@ def repack(data: bytes, header_sectors: int, replacements: dict[int, bytes]) -> 
         raise ValueError('replacement names an absent block')
     if not replacements:
         return data
+    encoded_blocks = encode_blocks(replacements)
     output = bytearray(data[:header_sectors * SECTOR])
     for row in sorted(rows, key=lambda value: value['sector']):
         start = len(output) // SECTOR
@@ -96,12 +121,10 @@ def repack(data: bytes, header_sectors: int, replacements: dict[int, bytes]) -> 
             replacement += bytes(-len(replacement) % SECTOR)
             if not replacement:
                 raise ValueError('empty block replacement')
-            encoded = compress(replacement)
+            encoded = encoded_blocks[row['index']]
             encoded += bytes(-len(encoded) % SECTOR)
             if len(encoded) < len(replacement):
                 blob, compressed_size = encoded, len(encoded) // SECTOR
-                if decompress(blob, len(replacement)) != replacement:
-                    raise ValueError('compressed replacement verification failed')
             else:
                 blob, compressed_size = replacement, 0
             size = len(replacement) // SECTOR

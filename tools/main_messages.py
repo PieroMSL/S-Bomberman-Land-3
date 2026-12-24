@@ -67,13 +67,8 @@ def decode(words, glyphs):
         elif code == 0x8001:
             output.append('<8001>')
         else:
-            # Arity is a hypothesis; the exact original words remain authoritative.
-            arity = code >> 8 & 0x7f
-            if arity > 8 or i + arity > len(words):
-                return None, len(words)
-            arguments = words[i:i + arity]
-            i += arity
-            output.append(f'<{code:04X}' + ''.join(f':{a:04X}' for a in arguments) + '>')
+            # Control codes take no argument: the word after 8100/8101 is ordinary text ("<8100>" + "KB").
+            output.append(f'<{code:04X}>')
     return ''.join(output), unknown
 
 

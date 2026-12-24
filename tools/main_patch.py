@@ -12,7 +12,7 @@ import struct
 from pathlib import Path
 from dig_inspect import resources
 from digtool import HEADER_SECTORS, repack, entries, decompress
-from main_font import extend_font, export, texture_pages, upload_to_indices
+from main_font import extend_font, page_count, shared_group, export, texture_pages, upload_to_indices
 from main_messages import font_map, message_table, build_table, decode
 
 CONTROL = re.compile(r'<(?:END|[0-9A-F]{4}(?::[0-9A-F]{4})*)>')
@@ -116,6 +116,23 @@ def pack_verified(source_archive, header_sectors, replacements):
     return packed, preserved_blocks
 
 
+def find_texture(payload, directory, font_id):
+    """Texture of a font: stored one or two entries before it, or right after, with exactly its page count."""
+    _, info = font_map(payload(font_id))
+    capacity = (info['atlas_width'] // info['width']) * (info['atlas_height'] // info['height'])
+    needed = -(-info['count'] // capacity)
+    for identifier in (font_id - 1, font_id - 2, font_id + 1):
+        if identifier not in directory:
+            continue
+        try:
+            pages = page_count(payload(identifier))
+        except (ValueError, IndexError, struct.error):
+            continue
+        if pages == needed:
+            return identifier
+    raise ValueError(f'no supported texture for font {font_id}')
+
+
 def build(catalog_path, output, typeface, texture_id=None, pack_archive=True):
     catalog = json.loads(catalog_path.read_text(encoding='utf8'))
     if not catalog['rows'] or any(row.get('status') != 'reviewed_translation' for row in catalog['rows']):
@@ -129,13 +146,28 @@ def build(catalog_path, output, typeface, texture_id=None, pack_archive=True):
     directory = {row['id']: row for row in resources(original, block['count'])}
     resource_id = catalog['resource_id']
     font_id = int(catalog['font'].split(':')[1])
-    texture_id = font_id - 1 if texture_id is None else texture_id
     payload = lambda identifier: original[directory[identifier]['offset']:directory[identifier]['offset'] + directory[identifier]['size']]
     source = payload(resource_id)
+    # Shared fonts live in another block of the same archive.
+    font_path = Path(catalog.get('font_block') or path)
+    shared = font_path.name != path.name or font_path.parent.name != path.parent.name
+    if shared:
+        font_original = font_path.read_bytes()
+        font_manifest = json.loads((font_path.parent / 'manifest.json').read_text(encoding='utf8'))
+        font_block = next(row for row in font_manifest['entries'] if row['file'] == font_path.name)
+        if hashlib.sha256(font_original).hexdigest() != font_block['sha256']:
+            raise ValueError('font block differs from extraction manifest')
+        font_directory = {row['id']: row for row in resources(font_original, font_block['count'])}
+        font_payload = lambda identifier: font_original[font_directory[identifier]['offset']:font_directory[identifier]['offset'] + font_directory[identifier]['size']]
+    else:
+        font_payload = payload
     if hashlib.sha256(source).hexdigest() != catalog['source_sha256']:
         raise ValueError('source message table hash differs')
-    original_glyphs, font_info = font_map(payload(font_id))
-    font, texture, latin = extend_font(payload(font_id), payload(texture_id), typeface)
+    if texture_id is None:
+        texture_id = find_texture(font_payload, font_directory if shared else directory, font_id)
+    original_glyphs, font_info = font_map(font_payload(font_id))
+    font, texture, latin = extend_font(font_payload(font_id), font_payload(texture_id), typeface,
+                                       shared_group(font_path.parent.name, int(font_path.stem), font_id)[1])
     characters = {character: index for index, character in original_glyphs.items()}
     characters.update(latin)
     rows = message_table(source)
@@ -146,8 +178,9 @@ def build(catalog_path, output, typeface, texture_id=None, pack_archive=True):
         if index in seen or not 0 <= index < len(words):
             raise ValueError('duplicate or invalid message index')
         seen.add(index)
-        reading, unknown = decode(words[index], original_glyphs)
-        if unknown or reading != row['source']:
+        # Glyphs without a known letter appear in the source as <GLYPH:nnnn>, so equality still proves the font.
+        reading, _ = decode(words[index], original_glyphs)
+        if reading != row['source']:
             raise ValueError(f'source/font mismatch at message {index}')
         if CONTROL.findall(row['source']) != CONTROL.findall(row['target']):
             raise ValueError(f'control sequence changed at message {index}')
@@ -161,12 +194,18 @@ def build(catalog_path, output, typeface, texture_id=None, pack_archive=True):
                 width += struct.unpack_from('<I', font, 20 + glyph * 8)[0]
             line_widths.append(dict(message=index, pixels=width, text=line))
     table = build_table(words)
-    rebuilt = replace_resources(original, block['count'], {resource_id: table, font_id: font, texture_id: texture})
+    replacements = {resource_id: table} if shared else {resource_id: table, font_id: font, texture_id: texture}
+    if shared and pack_archive:
+        raise ValueError('a table with a shared font must be packed with main_patch_many')
+    rebuilt = replace_resources(original, block['count'], replacements)
     output.mkdir(parents=True, exist_ok=True)
     for name, data in [('block.bin', rebuilt), ('messages.bin', table), ('font.bin', font), ('font.texture', texture)]:
         (output / name).write_bytes(data)
-    export(output / 'font.texture', output / 'font_atlas.png')
-    preview_messages(font, texture, [words[index] for index in changed[:8]], output / 'messages_preview.png')
+    try:
+        export(output / 'font.texture', output / 'font_atlas.png')
+        preview_messages(font, texture, [words[index] for index in changed[:8]], output / 'messages_preview.png')
+    except ValueError:
+        pass  # colour fonts and fonts with blank pages have no preview
     archive = Path(manifest['source'])
     packed, preserved_blocks = None, None
     if pack_archive:

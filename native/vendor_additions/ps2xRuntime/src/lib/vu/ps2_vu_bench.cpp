@@ -161,10 +161,23 @@ bool PS2Memory::vuBenchJob(const std::vector<std::vector<uint8_t>> &gif, const s
             const auto start = std::chrono::steady_clock::now();
             for (const auto &job : rec.jobs)
             {
+                // BL3_VU_BENCH_TRACE=<file>: hash of every job on its own, to find the first one where two engines differ.
+                static FILE *const trace = std::getenv("BL3_VU_BENCH_TRACE") ? std::fopen(std::getenv("BL3_VU_BENCH_TRACE"), "w") : nullptr;
+                const uint64_t before = hash;
+                if (trace)
+                    hash = 0xcbf29ce484222325ull;
                 for (const auto &packet : job.gif)
                     submitGifPacket(GifPathId::Path3, packet.data(), static_cast<uint32_t>(packet.size()), false);
                 for (const auto &data : job.vif1)
                     processVIF1Data(data.data(), static_cast<uint32_t>(data.size()));
+                if (trace)
+                {
+                    std::fprintf(trace, "%d %zu %016llx %016llx\n", it, static_cast<size_t>(&job - rec.jobs.data()),
+                                 static_cast<unsigned long long>(hash),
+                                 static_cast<unsigned long long>(fnv(0xcbf29ce484222325ull, m_vu1Data, PS2_VU1_DATA_SIZE)));
+                    std::fflush(trace);
+                    hash = before * 31u + hash;
+                }
             }
             const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
 

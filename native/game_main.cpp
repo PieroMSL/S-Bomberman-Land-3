@@ -1,3 +1,4 @@
+#include <cmath>
 #include <array>
 #include "ps2_runtime.h"
 #include "Syscalls/System.h"
@@ -15,6 +16,7 @@
 #include <string>
 #include <vector>
 #include "Stubs/Pad.h"
+#include "runtime/bl3_present_filter.h"
 
 // Hot wrappers check diagnostics flags; the environment is fixed at startup, so read each one once.
 #define BL3_CACHED_ENV(name) ([]() -> const char * { static const char *const cachedValue = std::getenv(name); return cachedValue; }())
@@ -529,6 +531,38 @@ static int testInterruptMask() {
         if (runtime.lookupFunction(pc) != runtime.lookupFunction(0x18b080u))
             throw std::runtime_error("Story resume redirected to a partial function");
     {
+        // Minigolf scales the ball shadow by 1 - 1/height using the game's software doubles. Their sign
+        // tests need the whole 64-bit register; a 32-bit test turned small heights into a huge black shadow.
+        auto softDouble = [&](uint32_t entry, double left, double right) {
+            R5900Context test{};
+            uint64_t a = 0, b = 0;
+            std::memcpy(&a, &left, sizeof a);
+            std::memcpy(&b, &right, sizeof b);
+            SET_GPR_U64((&test), 4, a);
+            SET_GPR_U64((&test), 5, b);
+            SET_GPR_U32((&test), 29, 0x1f00000u);
+            SET_GPR_U32((&test), 31, 0x123450u);
+            test.pc = entry;
+            for (int step = 0; test.pc != 0x123450u; ++step) {
+                if (step == 1000 || !runtime.hasFunction(test.pc))
+                    throw std::runtime_error("Software double routine did not return");
+                runtime.lookupFunction(test.pc)(ram.data(), &test, &runtime);
+            }
+            const uint64_t bits = GPR_U64((&test), 2);
+            double result = 0;
+            std::memcpy(&result, &bits, sizeof result);
+            return result;
+        };
+        for (double height : {0.0009765625, 0.0213, 0.125, 0.37, 0.93, 1.0, 1.7, 3.0, 42.5, 900.0}) {
+            const double inverse = softDouble(0x11a918u, 1.0, height);
+            const double scale = softDouble(0x11a628u, 1.0, inverse);
+            if (std::abs(inverse - 1.0 / height) > 1e-12 / height ||
+                std::abs(scale - (1.0 - 1.0 / height)) > 1e-12 * (1.0 + 1.0 / height))
+                throw std::runtime_error("Software double 1 - 1/h is wrong for h=" + std::to_string(height) +
+                                         ": " + std::to_string(scale));
+        }
+    }
+    {
         R5900Context test{};
         SET_GPR_U32((&test), 31, 0x123450u);
         SET_GPR_U32((&test), 4, 1u);
@@ -936,6 +970,7 @@ int main(int argc, char** argv) {
         if (argc == 3 && std::string_view(argv[1]) == "--test-house") return testHouseCallbacks(argv[2]);
         if (argc == 3 && std::string_view(argv[1]) == "--test-minigames") return testMinigameTables(argv[2]);
         if (argc == 2 && std::string_view(argv[1]) == "--test-interrupts") return testInterruptMask();
+        if (argc == 2 && std::string_view(argv[1]) == "--test-filter") return bl3TestPresentFilter();
         if (argc == 2 && std::string_view(argv[1]) == "--test-events") return testEventCallbacks();
         const auto executable = std::filesystem::absolute(argv[0]);
         const auto data = executable.parent_path() / "data";

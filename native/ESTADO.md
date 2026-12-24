@@ -340,7 +340,7 @@ Medido en la ruta fija del vestíbulo (`tools/lobby_route.script`, SSAA 4x, hilo
 
 **Fuera del registro a propósito.** 34 callbacks del SDK de Sony (`SDK_UNREGISTERED` en la auditoría). El planificador, SIF y RPC consultan `hasFunction()` y omiten estos manejadores; registrarlos cambiaría el comportamiento actual. Ninguno ha aparecido como destino faltante.
 
-**Sauna.** Sin reproducir. La nota del cierre es del 13-12 a las 12:57. Ese día hubo antes tres cierres: Bomber House (`0x3E2F90`, ya corregido), uno unos 20 s después de arrancar (`0x11FDC0` → `0x120048`) y otro a los 10 min (`0x140098` → `0x1CDB10`). El tercero es el candidato más probable. Falta entrar en la sauna con el EXE nuevo.
+**Sauna.** Sin reproducir. La nota del cierre es del 13-12 a las 12:57. Ese día hubo antes tres cierres: Bomber House (`0x3E2F90`, ya corregido), uno unos 20 s después de arrancar (`0x11FDC0` → `0x120048`) y otro a los 10 min (`0x140098` → `0x1CDB10`). El tercero es el candidato más probable. Falta entrar en la sauna con el EXE nuevo. Revisión del 23-12 (solo registros y código, sin abrir partidas): `0x1CDB10` es el dibujo de un efecto que se instala por personaje (`0x189A00` → `0x1CDBB0` → `0x1CDB60`) cuando su valor `+0x7DC` es mayor que cero; ese valor se suma a la altura, así que parece la profundidad al meterse en agua, lo que encaja con la sauna. Es una deducción: el registro no guarda el mapa. El destino está registrado en la PGO instalada y `--test-events` lo ejecuta con código 0.
 
 **Sin verificar.** El cruce real a la siguiente zona y la sauna. La auditoría es estática: no ve destinos calculados de otra forma.
 
@@ -518,3 +518,52 @@ Detalle en `reports/agentes/victorias_reales.md` (PGO instalada).
 - Ganadas con el mando, sin escribir en RAM: blancas 102, 106, 107, 111, 112 y 113 (6 de 25). Tras guardar y cargar en otro proceso siguen las 102, 106, 107 y 112.
 - 100, 104, 120 y 124 se entregan al completar los conjuntos de Red, Blue, Yellow y Green. Por tanto, el primer final exige de hecho las 125 piezas 0 a 124.
 - Las 25 tienen vía en los guiones (lectura estática). Las otras 19 no se han obtenido jugando, ni se ha abierto la puerta de `13:2` sin piezas puestas en RAM.
+
+### Tirones de imagen y retraso del mando (23-12-2026)
+
+- **Causa:** la ventana esperaba a que la GPU terminara todo lo pendiente antes de mostrar cada imagen. En escenas cargadas eso incluía la mayor parte del cuadro siguiente. La imagen salía a intervalos desiguales y, durante la espera, el juego seguía viendo el estado anterior del mando.
+- **Cambio** (`ps2_runtime.cpp`): la espera ocurre en un hilo propio (`PresentLatchThread`). Si la imagen no está lista en 10 ms, sigue la anterior y la nueva se muestra en un turno posterior. El mando se lee cada 3 o 4 ms durante las esperas. El reloj del juego no cambia.
+- **Prioridad:** el proceso pide prioridad algo superior a la normal en CPU y GPU. `BL3_HOST_PRIORITY=0` la desactiva y `BL3_PRESENT_THREAD=0` recupera la espera antigua.
+- **Medición:** mismo ejecutable, misma ruta hasta el vestíbulo, 56 s, ventana oculta y otros programas abiertos. `[pad-gap]` aparece con `BL3_PERF=1`.
+
+| | Sin el cambio | Con el cambio |
+|---|---|---|
+| Mayor tiempo sin leer el mando | 78 ms | 16 ms |
+| Veces por encima de 20 ms | 1282 | 0 |
+| Mayor intervalo entre imágenes | 78 ms | 33 ms |
+
+- **Sin comprobar:** minijuegos de precisión jugados con la ventana visible.
+
+### Preparación de la traducción al español (23-12-2026)
+
+- `tools/translation_book.py` crea un libro con los textos distintos de las tablas principales. `tools/translation_batches.py` los reparte y los vuelve a unir. Hay 12043 mensajes insertados en 171 tablas; dos no se insertan por falta de textura. La guía está en `native/localization/TRADUCCION.md`, fuera de Git porque la carpeta contiene texto original.
+- Los códigos `8100` y `8101` no llevan argumento: la palabra siguiente es texto. `main_messages.py` lo leía mal.
+- Muchas tablas usan fuentes guardadas en otro bloque. `main_patch.py` y `main_patch_many.py` ya las admiten.
+- `launch_game.ps1 -Idioma es` lee la carpeta `work/localized/es`, creada con `tools/build_localized_folder.py`. El port toma los archivos de la carpeta del ELF antes que los de la ISO, por eso una ISO modificada no cambia los textos. Sin esa opción se abre la versión japonesa.
+- **Pantalla negra al arrancar en español.** El descompresor del juego (`0x12a010`) solo pone a cero los 256 cursores; el diccionario conserva posiciones del bloque anterior. `digtool.compress` usaba entradas sin escribir como si valieran 0 y el juego recibía datos corruptos. Ahora solo usa entradas escritas por el propio bloque, y `decompress` rechaza las demás. Comprobado en 93 bloques originales: ninguno usa entradas sin escribir.
+- **Letras equivocadas en los menús.** Las tablas de menú no indican su fuente: el juego elige una de varias que comparten los glifos 0 a 268 (3/3, 3/9, 405/1 y 405/3 de `CDDATA`; 3/2 y 3/7 para los diálogos). El primer paquete añadía las letras latinas solo a una, con otro número en cada caso, y el resto mostraba kanji. Ahora todas empiezan en el mismo número (600 y 378). La tabla `0x2bfdc0` del ejecutable da la textura y la fuente de cada tipo de texto. La fuente 405/3 es de 8 bits con borde y paleta por página; `main_font.extend_colour_texture` la amplía con el mismo estilo.
+- **Sí y No.** Son 12 textos fijos de `SLPM_626.43`, en 6 parejas. La función `0x14ddb0` busca cada dos bytes en la fuente 405/3. `build_localized_folder.py` los cambia solo en la copia de `work/localized/es`.
+- Con estos cambios se insertan 12043 mensajes en 171 tablas (86 bloques). No se ha comprobado en partida.
+- **Rótulos dibujados.** `tools/sprite_labels.py` redibuja en español las palabras de los menús que son imágenes (18 mapas de piezas en 16 bloques). Lee la textura de 8 bits o RGBA, reutiliza el espacio de las letras japonesas y ajusta las piezas. Comprobado solo sobre los archivos, no en el juego.
+- **Modo de cápsulas y palabras dentro de texturas.** `tools/small_text.py` traduce 586 textos del ejecutable en su mismo hueco y añade las letras españolas a su fuente de 6x12. `sprite_labels.redraw` cambia las palabras fijas de las texturas que lista `es/texturas.json`. Comprobado solo sobre los archivos, no en el juego.
+
+### Filtro de imagen (24-12-2026)
+
+- **Qué hace:** da más nitidez, limitada por los píxeles vecinos para no crear halos, y colores algo más vivos. Está en `runtime/bl3_present_filter.h` y actúa solo al dibujar la imagen terminada en la ventana. No cambia la velocidad ni la lógica del juego.
+- **Uso:** activado por defecto. F9 lo quita o lo pone durante la partida. `launch_game.ps1 -SinFiltro` arranca sin él.
+- **Coste:** `BombermanLand3.exe --test-filter` mide en ventana oculta, a 1920x1080, 48-60 µs de GPU por imagen con filtro y 33 µs sin él. Comprueba también que un gris liso no cambia.
+- **EXE:** `377D4C0D94A8…` (PGO con el perfil anterior: 18082 de 18084 funciones lo usan).
+- **Sin comprobar:** el aspecto dentro del juego y los FPS durante una partida.
+
+### Pantalla negra en el minigolf (23-12-2026)
+
+- **Síntoma:** destellos negros alrededor de la bola, sobre todo al bajar una pendiente.
+- **Causa:** el juego escala la sombra de la bola con `1 - 1/altura` (`MINIGAME`, `0x4680A0`). La cuenta usa los números de doble precisión por software del compilador original. En `0x11A4F4` (`_fpadd_parts`) un `BLTZL` mira el signo de una resta de 64 bits, y el recompilador generaba `GPR_S32`, que solo mira los 32 bits bajos. Con alturas pequeñas salía +47 en vez de -47 y la sombra cubría la pantalla.
+- **Corrección:** `control_flow_emitter.cpp` usa `GPR_S64` en `BLEZ`, `BGTZ`, `BLTZ` y `BGEZ` y sus variantes. Los resultados de 32 bits ya se guardan con el signo extendido, así que no cambian. En el código ya generado (`native/generated`, no versionado) se aplicó la misma sustitución en 6977 comparaciones de 3608 archivos. Al volver a generar sale igual con el generador corregido.
+- **Prueba:** `--test-interrupts` ejecuta `1 - 1/h` con las rutinas del juego y compara con el resultado del PC.
+- **Descartado:** el motor rápido de la VU1. Una grabación con el fallo da los mismos resultados con el motor rápido y con el intérprete.
+- **Diagnóstico nuevo, apagado por defecto:** `BL3_BLACK_PROBE=<carpeta>` guarda los cuadros casi negros y `BL3_VU_BENCH_TRACE=<archivo>` escribe una huella por trabajo de la VU1.
+- **Comprobado:** minigolf en segundo plano con la misma secuencia de golpes que lo provocaba: ningún destello parcial en 5160 cuadros. Queda un cuadro negro con el marcador visible en cada cambio de cámara tras un golpe; parece el fundido del juego, sin confirmar con la consola original.
+- **Tirones:** 80 s de minigolf en español, sin capturas y en ventana oculta: 60 FPS y ningún intervalo de lectura del mando por encima de 20 ms (peor, 10 ms). Zonas grandes sin medir con este EXE.
+- **EXE:** `9D5C40D223A3…` (PGO con el perfil anterior).
+- **Sauna:** funciona bien, confirmado por el usuario.

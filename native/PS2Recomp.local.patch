@@ -1208,6 +1208,41 @@ index 3035618..0083da0 100644
          return 1;
      std::cout << "ps2xIOP import tests passed\n";
      return 0;
+diff --git a/ps2xRecomp/src/lib/control_flow_emitter.cpp b/ps2xRecomp/src/lib/control_flow_emitter.cpp
+index 4bf8dc5..ea433e8 100644
+--- a/ps2xRecomp/src/lib/control_flow_emitter.cpp
++++ b/ps2xRecomp/src/lib/control_flow_emitter.cpp
+@@ -404,12 +404,13 @@ namespace ps2recomp
+         case OPCODE_BNE:
+         case OPCODE_BNEL:
+             return fmt::format("GPR_U64(ctx, {}) != GPR_U64(ctx, {})", rsReg, rtReg);
++        // The R5900 tests the sign of the whole 64-bit register (32-bit results are kept sign-extended).
+         case OPCODE_BLEZ:
+         case OPCODE_BLEZL:
+-            return fmt::format("GPR_S32(ctx, {}) <= 0", rsReg);
++            return fmt::format("GPR_S64(ctx, {}) <= 0", rsReg);
+         case OPCODE_BGTZ:
+         case OPCODE_BGTZL:
+-            return fmt::format("GPR_S32(ctx, {}) > 0", rsReg);
++            return fmt::format("GPR_S64(ctx, {}) > 0", rsReg);
+         case OPCODE_REGIMM:
+             switch (m_branchInst.rt)
+             {
+@@ -417,12 +418,12 @@ namespace ps2recomp
+             case REGIMM_BLTZL:
+             case REGIMM_BLTZAL:
+             case REGIMM_BLTZALL:
+-                return fmt::format("GPR_S32(ctx, {}) < 0", rsReg);
++                return fmt::format("GPR_S64(ctx, {}) < 0", rsReg);
+             case REGIMM_BGEZ:
+             case REGIMM_BGEZL:
+             case REGIMM_BGEZAL:
+             case REGIMM_BGEZALL:
+-                return fmt::format("GPR_S32(ctx, {}) >= 0", rsReg);
++                return fmt::format("GPR_S64(ctx, {}) >= 0", rsReg);
+             default:
+                 return "false";
+             }
 diff --git a/ps2xRecomp/src/lib/fpu_translator.cpp b/ps2xRecomp/src/lib/fpu_translator.cpp
 index 435db3a..fc92cf6 100644
 --- a/ps2xRecomp/src/lib/fpu_translator.cpp
@@ -5272,7 +5307,7 @@ index 8590f14..773330b 100644
 +    return true;
 +}
 diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
-index 45cb9d2..c0fb9e3 100644
+index 45cb9d2..21b31a9 100644
 --- a/ps2xRuntime/src/lib/ps2_runtime.cpp
 +++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
 @@ -1,4 +1,5 @@
@@ -5281,15 +5316,16 @@ index 45cb9d2..c0fb9e3 100644
  #include "ps2_log.h"
  #include "ps2_stubs.h"
  #include "ps2_syscalls.h"
-@@ -6,6 +7,7 @@
+@@ -6,6 +7,8 @@
  #include "ps2_runtime_macros.h"
  #include "runtime/gs/gs_frontend.h"
  #include "runtime/ee_scheduler.h"
 +#include "runtime/bl3_perf.h"
++#include "runtime/bl3_present_filter.h"
  #include "ThreadNaming.h"
  #include "Kernel/Stubs/Audio.h"
  #include "Kernel/Stubs/GS.h"
-@@ -13,6 +15,9 @@
+@@ -13,8 +16,17 @@
  #include "ps2_host_backend.h"
  #include "ps2_iop_host.h"
  #include "ps2x/iop/iop_subsystem.h"
@@ -5298,8 +5334,16 @@ index 45cb9d2..c0fb9e3 100644
 +#endif
  
  #include <iostream>
++#include <memory>
++#include <utility>
++#include <mutex>
++#include <functional>
++#include <exception>
++#include <condition_variable>
  #include <stdexcept>
-@@ -26,12 +31,46 @@
+ #include <fstream>
+ #include <algorithm>
+@@ -26,12 +38,179 @@
  #include <thread>
  #include <unordered_map>
  #include <sstream>
@@ -5321,6 +5365,139 @@ index 45cb9d2..c0fb9e3 100644
 +// latches and presents it once, and swapchain VSync paces the swap instead of SetTargetFPS(60)'s sleep, whose 60 Hz
 +// beat against the guest's own 60 Hz clock repeated some frames and dropped others. BL3_PRESENT_LEGACY=1 restores the
 +// SetTargetFPS(60) polling loop; BL3_PRESENT_VSYNC=0/1 overrides the swapchain VSync choice.
++// Windows schedules CPU and GPU time between programs. At equal priority a game or browser left open can hold the GPU
++// for tens of milliseconds, which shows up as random hitches. Ask for slightly more than normal (never real time).
++// BL3_HOST_PRIORITY=0 keeps the default. Declared by hand because windows.h clashes with raylib.h.
++#if defined(_WIN32)
++extern "C"
++{
++    __declspec(dllimport) void *__stdcall GetCurrentProcess();
++    __declspec(dllimport) int __stdcall SetPriorityClass(void *process, unsigned long priorityClass);
++}
++#endif
++static void bl3RaiseHostPriority()
++{
++#if defined(_WIN32)
++    const char *value = std::getenv("BL3_HOST_PRIORITY");
++    if (value != nullptr && std::strcmp(value, "0") == 0)
++        return;
++    constexpr unsigned long kAboveNormalPriorityClass = 0x8000ul;
++    const int cpu = SetPriorityClass(GetCurrentProcess(), kAboveNormalPriorityClass);
++    long gpu = -1;
++    if (void *gdi = GetModuleHandleW(L"gdi32.dll"))
++    {
++        using SetGpuPriority = long(__stdcall *)(void *, int);
++        if (auto set = reinterpret_cast<SetGpuPriority>(GetProcAddress(gdi, "D3DKMTSetProcessSchedulingPriorityClass")))
++        {
++            gpu = set(GetCurrentProcess(), 4); // HIGH
++            if (gpu != 0)
++                gpu = set(GetCurrentProcess(), 3); // ABOVE_NORMAL
++        }
++    }
++    std::fprintf(stderr, "[host-priority] cpu=%d gpu-status=0x%lx\n", cpu, static_cast<unsigned long>(gpu));
++#endif
++}
++
++// Runs the presentation latch off the window thread. The latch waits for whatever the GS is drawing, which in busy
++// scenes is most of the next frame: waiting for it here showed pictures at uneven times (7 ms, 27 ms, 7 ms...) and left
++// the controller unread meanwhile. Now a latch that misses its deadline is shown on a later VBlank and the previous
++// picture stays up. BL3_PRESENT_THREAD=0 restores the wait on the window thread.
++class PresentLatchThread
++{
++public:
++    ~PresentLatchThread()
++    {
++        {
++            std::lock_guard<std::mutex> lock(m_mutex);
++            m_stop = true;
++        }
++        m_cv.notify_all();
++        if (m_thread.joinable())
++            m_thread.join();
++    }
++
++    static bool enabled()
++    {
++        static const bool threaded = []
++        {
++            const char *value = std::getenv("BL3_PRESENT_THREAD");
++            return value == nullptr || std::strcmp(value, "0") != 0;
++        }();
++        return threaded;
++    }
++
++    bool busy()
++    {
++        std::lock_guard<std::mutex> lock(m_mutex);
++        return m_busy;
++    }
++
++    void start(std::function<void()> work)
++    {
++        if (!m_thread.joinable())
++            m_thread = std::thread([this] { loop(); });
++        std::lock_guard<std::mutex> lock(m_mutex);
++        m_work = std::move(work);
++        m_busy = true;
++        m_cv.notify_all();
++    }
++
++    // True when the latch finished within the limit. Rethrows its failure.
++    template <typename Poll>
++    bool wait(std::chrono::milliseconds limit, const Poll &poll)
++    {
++        const auto deadline = std::chrono::steady_clock::now() + limit;
++        std::unique_lock<std::mutex> lock(m_mutex);
++        while (m_busy && std::chrono::steady_clock::now() < deadline)
++        {
++            if (m_cv.wait_for(lock, std::chrono::milliseconds(3), [this] { return !m_busy; }))
++                break;
++            lock.unlock();
++            poll();
++            lock.lock();
++        }
++        if (m_error)
++            std::rethrow_exception(std::exchange(m_error, nullptr));
++        return !m_busy;
++    }
++
++private:
++    void loop()
++    {
++        std::unique_lock<std::mutex> lock(m_mutex);
++        for (;;)
++        {
++            m_cv.wait(lock, [this] { return m_stop || m_busy; });
++            if (m_stop)
++                return;
++            auto work = std::move(m_work);
++            lock.unlock();
++            std::exception_ptr error;
++            try
++            {
++                work();
++            }
++            catch (...)
++            {
++                error = std::current_exception();
++            }
++            lock.lock();
++            m_error = error;
++            m_busy = false;
++            m_cv.notify_all();
++        }
++    }
++
++    std::mutex m_mutex;
++    std::condition_variable m_cv;
++    std::function<void()> m_work;
++    std::exception_ptr m_error;
++    bool m_busy = false;
++    bool m_stop = false;
++    std::thread m_thread;
++};
++static PresentLatchThread s_presentLatchThread;
++
 +static bool bl3PresentLegacy()
 +{
 +    static const bool legacy = []
@@ -5346,7 +5523,7 @@ index 45cb9d2..c0fb9e3 100644
  #define ELF_MAGIC 0x464C457F // "\x7FELF" in little endian
  #define ET_EXEC 2            // Executable file
  #define EM_MIPS 8            // MIPS architecture
-@@ -46,8 +85,10 @@ static constexpr uint32_t DEFAULT_FB_ADDR = (PS2_RAM_SIZE - DEFAULT_FB_SIZE - 0x
+@@ -46,8 +225,10 @@ static constexpr uint32_t DEFAULT_FB_ADDR = (PS2_RAM_SIZE - DEFAULT_FB_SIZE - 0x
  static constexpr int HOST_WINDOW_WIDTH = 960;
  static constexpr int HOST_WINDOW_HEIGHT = 544;
  #else
@@ -5359,7 +5536,7 @@ index 45cb9d2..c0fb9e3 100644
  #endif
  struct ElfHeader
  {
-@@ -90,7 +131,7 @@ namespace
+@@ -90,7 +271,7 @@ namespace
      constexpr uint32_t kGuestHeapDefaultBase = 0x00100000u;
      constexpr uint32_t kGuestHeapDefaultAlignment = 16u;
      constexpr uint32_t kGuestHeapSafetyPad = 0x1000u;
@@ -5368,10 +5545,11 @@ index 45cb9d2..c0fb9e3 100644
  
      constexpr uint32_t COP0_CAUSE_EXCCODE_MASK = 0x0000007Cu;
      constexpr uint32_t COP0_CAUSE_BD = 0x80000000u;
-@@ -373,8 +414,33 @@ namespace
+@@ -373,8 +554,34 @@ namespace
      }
  }
  
+-static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint32_t &outHeight)
 +static void ApplyFrameTextureFilter(const Texture2D &tex)
 +{
 +    // Scaling the PS2 image to the window with nearest-neighbour made every texel a hard block,
@@ -5395,14 +5573,15 @@ index 45cb9d2..c0fb9e3 100644
 +    ApplyFrameTextureFilter(tex);
 +}
 +
- static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint32_t &outHeight)
++static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint32_t &outHeight,
++                        const std::function<void()> &pollInput)
  {
 +    bl3perf::counters().uploadCalls.fetch_add(1u, std::memory_order_relaxed);
 +    bl3perf::ScopedTimer uploadTotalTimer(bl3perf::counters().uploadNs);
      static uint64_t s_lastPresentationTick = std::numeric_limits<uint64_t>::max();
      static bool s_hasLatchedInitialFrame = false;
      static uint32_t s_lastDisplayFbp = std::numeric_limits<uint32_t>::max();
-@@ -384,18 +450,23 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
+@@ -384,18 +591,46 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
      static uint32_t s_lastHeight = 0u;
      static bool s_hasUploadedFrame = false;
      static std::vector<uint8_t> s_scratch;
@@ -5410,25 +5589,51 @@ index 45cb9d2..c0fb9e3 100644
  
      const uint64_t currentTick = rt->eeScheduler().currentVSyncTick();
      const bool needsLatch = !s_hasLatchedInitialFrame || currentTick != s_lastPresentationTick;
++    static bool s_latchUnshown = false; // a latch finished after its deadline and has not been shown
++    bool showFrame = false;
      if (needsLatch)
      {
 -        rt->gs().latchHostPresentationFrame();
+-        s_lastPresentationTick = currentTick;
+-        s_hasLatchedInitialFrame = true;
 +        bl3perf::ScopedTimer latchTimer(bl3perf::counters().latchNs);
 +        // Present: latch only after the GS has consumed everything the EE queued before this vsync.
 +        // Host thread, so a worker failure is left for the EE to rethrow.
-+        rt->memory().vuWorkerDrain(false);
-+        rt->memory().gsQueueDrain();
-+        latchAtFrameBoundary([rt] { rt->gs().latchHostPresentationFrame(); });
-         s_lastPresentationTick = currentTick;
-         s_hasLatchedInitialFrame = true;
++        const auto latch = [rt]
++        {
++            rt->memory().vuWorkerDrain(false);
++            rt->memory().gsQueueDrain();
++            latchAtFrameBoundary([rt] { rt->gs().latchHostPresentationFrame(); });
++        };
++        if (!PresentLatchThread::enabled())
++        {
++            latch();
++            showFrame = true;
++        }
++        else if (!s_presentLatchThread.busy() || !s_hasUploadedFrame)
++        {
++            // The deadline leaves time to upload and swap within the same 16.7 ms.
++            const auto limit = std::chrono::milliseconds(s_hasUploadedFrame ? 10 : 10000);
++            if (!s_presentLatchThread.busy())
++                s_presentLatchThread.start(latch);
++            const bool finished = s_presentLatchThread.wait(limit, pollInput);
++            showFrame = finished || s_latchUnshown;
++            s_latchUnshown = !finished;
++        }
++        if (showFrame || !s_hasUploadedFrame)
++        {
++            s_lastPresentationTick = currentTick;
++            s_hasLatchedInitialFrame = true;
++        }
      }
-     else if (s_hasUploadedFrame)
+-    else if (s_hasUploadedFrame)
++    if (!showFrame && s_hasUploadedFrame)
      {
 +        bl3perf::counters().presentSkipped.fetch_add(1u, std::memory_order_relaxed);
          outWidth = (s_lastWidth != 0u) ? s_lastWidth : FB_WIDTH;
          outHeight = (s_lastHeight != 0u) ? s_lastHeight : DEFAULT_DISPLAY_HEIGHT;
          return;
-@@ -407,13 +478,22 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
+@@ -407,13 +642,22 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
      uint32_t displayFbp = 0u;
      uint32_t sourceFbp = 0u;
      bool usedPreferredDisplaySource = false;
@@ -5458,7 +5663,7 @@ index 45cb9d2..c0fb9e3 100644
          Image blank = GenImageColor(FB_WIDTH, FB_HEIGHT, MAGENTA);
          UpdateTexture(tex, blank.data);
          UnloadImage(blank);
-@@ -450,28 +530,13 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
+@@ -450,28 +694,13 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
      s_lastWidth = width;
      s_lastHeight = height;
  
@@ -5492,7 +5697,7 @@ index 45cb9d2..c0fb9e3 100644
      outWidth = width;
      outHeight = height;
      s_hasUploadedFrame = true;
-@@ -529,6 +594,9 @@ PS2Runtime::~PS2Runtime()
+@@ -529,6 +758,9 @@ PS2Runtime::~PS2Runtime()
      try
      {
          requestStop();
@@ -5502,7 +5707,7 @@ index 45cb9d2..c0fb9e3 100644
          m_iopSubsystem.reset();
          m_iopHost.reset();
  #if defined(PLATFORM_VITA)
-@@ -570,6 +638,35 @@ ps2x::iop::ModuleLoadResult PS2Runtime::loadIopModule(std::string_view path, con
+@@ -570,6 +802,35 @@ ps2x::iop::ModuleLoadResult PS2Runtime::loadIopModule(std::string_view path, con
      return m_iopSubsystem->loadModule(path, arguments, argumentSize);
  }
  
@@ -5538,7 +5743,7 @@ index 45cb9d2..c0fb9e3 100644
  ps2x::iop::ModuleLoadResult PS2Runtime::loadIopModuleBuffer(uint32_t guestAddress, const void *arguments, uint32_t argumentSize)
  {
      auto scope = m_iopHost->enterCall(nullptr, m_memory.getRDRAM());
-@@ -652,6 +749,11 @@ bool PS2Runtime::isIopMemoryRange(uint32_t address, size_t size) const
+@@ -652,6 +913,11 @@ bool PS2Runtime::isIopMemoryRange(uint32_t address, size_t size) const
  
  bool PS2Runtime::syncCoreSubsystems()
  {
@@ -5550,7 +5755,7 @@ index 45cb9d2..c0fb9e3 100644
      uint8_t *const rdram = m_memory.getRDRAM();
      uint8_t *const gsVram = m_memory.getGSVRAM();
      if (!rdram || !gsVram)
-@@ -665,45 +767,106 @@ bool PS2Runtime::syncCoreSubsystems()
+@@ -665,45 +931,106 @@ bool PS2Runtime::syncCoreSubsystems()
      }
  
      m_gs.init(gsVram, static_cast<uint32_t>(PS2_GS_VRAM_SIZE), &m_memory.gs());
@@ -5675,7 +5880,7 @@ index 45cb9d2..c0fb9e3 100644
      resetIop();
      m_vu0.reset();
      m_vu1.reset();
-@@ -731,12 +894,19 @@ bool PS2Runtime::initialize(const char *title)
+@@ -731,12 +1058,20 @@ bool PS2Runtime::initialize(const char *title)
  #if defined(PLATFORM_VITA)
          InitWindow(HOST_WINDOW_WIDTH, HOST_WINDOW_HEIGHT, title); // raylib vita does not support audio
  #else
@@ -5693,11 +5898,12 @@ index 45cb9d2..c0fb9e3 100644
 +        // Paced presentation waits on guest VBlanks (and swapchain VSync); a sleep-based frame cap on top of that
 +        // would only add a second, beating clock.
 +        SetTargetFPS(bl3PresentLegacy() ? 60 : 0);
++        bl3RaiseHostPriority();
 +        m_padBackend.update();
          if (m_debugUiInitCallback)
          {
              m_debugUiInitCallback(*this, m_debugUiUserData);
-@@ -1003,6 +1173,9 @@ bool PS2Runtime::loadELF(const std::string &elfPath)
+@@ -1003,6 +1338,9 @@ bool PS2Runtime::loadELF(const std::string &elfPath)
  
      m_iopSubsystem->reset();
  
@@ -5707,7 +5913,7 @@ index 45cb9d2..c0fb9e3 100644
      ps2_game_overrides::applyMatching(*this,
                                        elfPath,
                                        m_cpuContext.pc,
-@@ -1090,6 +1263,11 @@ namespace
+@@ -1090,6 +1428,11 @@ namespace
  
  bool PS2Runtime::replaceFunction(uint32_t address, RecompiledFunction func)
  {
@@ -5719,7 +5925,7 @@ index 45cb9d2..c0fb9e3 100644
      uint32_t slot = 0u;
      if (!generatedFunctionTableSlot(address, slot))
      {
-@@ -1109,10 +1287,21 @@ bool PS2Runtime::registerFunction(uint32_t address, RecompiledFunction func)
+@@ -1109,10 +1452,21 @@ bool PS2Runtime::registerFunction(uint32_t address, RecompiledFunction func)
      return replaceFunction(address, func);
  }
  
@@ -5743,7 +5949,7 @@ index 45cb9d2..c0fb9e3 100644
  }
  
  const char *describeGuestBranchKind(PS2Runtime::GuestBranchKind kind)
-@@ -1137,9 +1326,30 @@ const char *describeGuestBranchKind(PS2Runtime::GuestBranchKind kind)
+@@ -1137,9 +1491,30 @@ const char *describeGuestBranchKind(PS2Runtime::GuestBranchKind kind)
  PS2Runtime::RecompiledFunction PS2Runtime::lookupFunction(uint32_t address)
  {
      pushDispatchPc(address);
@@ -5775,7 +5981,7 @@ index 45cb9d2..c0fb9e3 100644
      {
          RecompiledFunction fn = g_ps2RecompiledFunctionTable[slot];
          if (fn != nullptr)
-@@ -1353,10 +1563,20 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
+@@ -1353,10 +1728,20 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
      ctx->pc = targetPc;
      const bool isCall = (kind == GuestBranchKind::DirectCall || kind == GuestBranchKind::IndirectCall);
  
@@ -5800,7 +6006,7 @@ index 45cb9d2..c0fb9e3 100644
      {
          return false;
      }
-@@ -1372,7 +1592,8 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
+@@ -1372,7 +1757,8 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
          return false;
      }
  
@@ -5810,7 +6016,7 @@ index 45cb9d2..c0fb9e3 100644
      {
          reportMissingFunction(rdram, ctx, targetPc, sourcePc, kind, debugName);
  
-@@ -1394,7 +1615,10 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
+@@ -1394,7 +1780,10 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
          return false;
      }
  
@@ -5822,7 +6028,7 @@ index 45cb9d2..c0fb9e3 100644
      const uint32_t entryPc = ctx->pc;
      targetFn(rdram, ctx, this);
  
-@@ -1975,6 +2199,20 @@ uint32_t PS2Runtime::guestHeapLimit() const
+@@ -1975,6 +2364,20 @@ uint32_t PS2Runtime::guestHeapLimit() const
      return m_guestHeapConfigured ? m_guestHeapLimit : m_guestHeapSuggestedBase;
  }
  
@@ -5843,7 +6049,7 @@ index 45cb9d2..c0fb9e3 100644
  uint32_t PS2Runtime::reserveAsyncCallbackStack(uint32_t size, uint32_t alignment)
  {
      if (size == 0u)
-@@ -2109,7 +2347,17 @@ void PS2Runtime::Store32(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint
+@@ -2109,7 +2512,17 @@ void PS2Runtime::Store32(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint
      ps2TraceGuestWrite(rdram, vaddr, 4u, value, 0u, "WRITE32", ctx);
      try
      {
@@ -5861,7 +6067,7 @@ index 45cb9d2..c0fb9e3 100644
          drainCompletedDmacHandlers(rdram);
      }
      catch (const std::exception &)
-@@ -2357,10 +2605,10 @@ void PS2Runtime::run()
+@@ -2357,10 +2770,12 @@ void PS2Runtime::run()
  
      RUNTIME_LOG("Starting execution at address 0x" << std::hex << m_cpuContext.pc << std::dec);
  
@@ -5873,10 +6079,12 @@ index 45cb9d2..c0fb9e3 100644
 +    // (native 512/640-wide modes, paraLLEl-GS high-resolution scanout).
 +    Texture2D frameTex{};
 +    EnsureFrameTexture(frameTex, FB_WIDTH, FB_HEIGHT);
++    Bl3PresentFilter presentFilter;
++    presentFilter.load();
  
      std::atomic<bool> gameThreadFinished{false};
  
-@@ -2386,8 +2634,289 @@ void PS2Runtime::run()
+@@ -2386,8 +2801,324 @@ void PS2Runtime::run()
          gameThreadFinished.store(true, std::memory_order_release); });
  
      uint64_t tick = 0;
@@ -6084,13 +6292,48 @@ index 45cb9d2..c0fb9e3 100644
 +             presentStatFlips = 0u;
 +    auto presentStatStart = std::chrono::steady_clock::now();
 +
++    // [pad-gap] (BL3_PERF): the longest time the game could read an old controller state.
++    const auto samplePad = [this, perfEnabled, last = std::chrono::steady_clock::now(),
++                            window = std::chrono::steady_clock::now(), worst = 0.0, over = 0u]() mutable
++    {
++        m_padBackend.update();
++        if (!perfEnabled)
++            return;
++        const auto now = std::chrono::steady_clock::now();
++        const double gap = std::chrono::duration<double, std::milli>(now - last).count();
++        last = now;
++        worst = std::max(worst, gap);
++        over += gap > 20.0 ? 1u : 0u;
++        if (now - window >= std::chrono::seconds(1))
++        {
++            std::fprintf(stderr, "[pad-gap] worst_ms=%.1f over20=%u\n", worst, over);
++            window = now;
++            worst = 0.0;
++            over = 0u;
++        }
++    };
++    auto samplePadShared = std::make_shared<std::decay_t<decltype(samplePad)>>(samplePad);
++    const std::function<void()> pollInput = [samplePadShared]
++    {
++        PollInputEvents();
++        (*samplePadShared)();
++    };
      while (!isStopRequested() && !gameThreadFinished.load(std::memory_order_acquire))
      {
 +        // Paced: sleep until the guest finishes its next VBlank, so each guest frame is latched and presented once.
 +        // The 50 ms timeout keeps the window, pad and close button serviced while the guest stalls (loads).
-+        const uint64_t observedTick = pacedPresent
-+                                          ? m_eeScheduler->waitPresentationTick(presentTick, std::chrono::milliseconds(50))
-+                                          : m_eeScheduler->currentVSyncTick();
++        uint64_t observedTick = m_eeScheduler->currentVSyncTick();
++        if (pacedPresent)
++        {
++            // Short slices keep the controller fresh while waiting (the game reads the last sample taken here).
++            for (int slice = 0; slice < 12; ++slice)
++            {
++                observedTick = m_eeScheduler->waitPresentationTick(presentTick, std::chrono::milliseconds(4));
++                if (observedTick != presentTick || isStopRequested())
++                    break;
++                pollInput();
++            }
++        }
 +        if (presentStats)
 +        {
 +            const uint64_t delta = observedTick - presentTick;
@@ -6166,10 +6409,45 @@ index 45cb9d2..c0fb9e3 100644
          PS2_IF_AGRESSIVE_LOGS({
              tick++;
              if ((tick % 120) == 0)
-@@ -2424,15 +2953,28 @@ void PS2Runtime::run()
+@@ -2422,30 +3153,95 @@ void PS2Runtime::run()
+         });
+         uint32_t presentWidth = FB_WIDTH;
          uint32_t presentHeight = DEFAULT_DISPLAY_HEIGHT;
-         UploadFrame(frameTex, this, presentWidth, presentHeight);
- 
+-        UploadFrame(frameTex, this, presentWidth, presentHeight);
++        UploadFrame(frameTex, this, presentWidth, presentHeight, pollInput);
++
++        // BL3_BLACK_PROBE=<existing folder>: diagnostic for black flashes. Checks every frame and keeps the ones whose
++        // black area suddenly grows, together with the frame before (at most 40 pairs).
++        static const char *const blackProbe = std::getenv("BL3_BLACK_PROBE");
++        if (blackProbe)
++        {
++            static Image previous{};
++            static int previousBlack = 0, saved = 0;
++            Image frame = LoadImageFromTexture(frameTex);
++            const auto *pixels = static_cast<const Color *>(frame.data);
++            int black = 0, total = 0;
++            for (int y = 4; y < frame.height; y += 8)
++                for (int x = 4; x < frame.width; x += 8, ++total)
++                {
++                    const Color &c = pixels[y * frame.width + x];
++                    black += c.r < 6 && c.g < 6 && c.b < 6;
++                }
++            const int share = total ? black * 1000 / total : 0;
++            if (probeTick % 60u == 0u || std::abs(share - previousBlack) > 8)
++                std::cerr << "[black-probe] tick=" << probeTick << " permille=" << share << std::endl;
++            if (previous.data && share > previousBlack + 8 && share < 950 && saved < 40)
++            {
++                const std::string name = std::string(blackProbe) + "/" + std::to_string(probeTick);
++                ExportImage(previous, (name + "a.png").c_str());
++                ExportImage(frame, (name + "b.png").c_str());
++                ++saved;
++            }
++            if (previous.data)
++                UnloadImage(previous);
++            previous = frame;
++            previousBlack = share;
++        }
++
 +        if (probeTick % 60u == 0u)
 +        {
 +            if (const char* capture = ([] { static const char *cached = std::getenv("BL3_CAPTURE"); return cached; }()))
@@ -6179,8 +6457,8 @@ index 45cb9d2..c0fb9e3 100644
 +                UnloadImage(frame);
 +            }
 +        }
-+
-+        m_padBackend.update();
+ 
++        (*samplePadShared)();
          BeginDrawing();
          ClearBackground(BLACK);
          const float srcWidth = static_cast<float>(std::max<uint32_t>(1u, presentWidth));
@@ -6198,7 +6476,13 @@ index 45cb9d2..c0fb9e3 100644
          const Rectangle srcRect{0.0f, 0.0f, srcWidth, srcHeight};
          const Rectangle dstRect{
              (screenWidth - dstWidth) * 0.5f,
-@@ -2444,8 +2986,27 @@ void PS2Runtime::run()
+             (screenHeight - dstHeight) * 0.5f,
+             dstWidth,
+             dstHeight};
+-        DrawTexturePro(frameTex, srcRect, dstRect, Vector2{0.0f, 0.0f}, 0.0f, WHITE);
++        presentFilter.pollKey();
++        presentFilter.draw(frameTex, srcRect, dstRect);
+         if (m_debugUiInitialized && m_debugUiDrawCallback)
          {
              m_debugUiDrawCallback(*this, m_debugUiUserData);
          }
@@ -6226,6 +6510,23 @@ index 45cb9d2..c0fb9e3 100644
          if (WindowShouldClose())
          {
              RUNTIME_LOG("[run] window close requested, breaking out of loop");
+@@ -2454,6 +3250,8 @@ void PS2Runtime::run()
+         }
+     }
+ 
++    // The latch uses this runtime: it has to be over before anything is torn down.
++    s_presentLatchThread.wait(std::chrono::hours(1), [] {});
+     requestStop();
+     if (gameThread.joinable())
+     {
+@@ -2465,6 +3263,7 @@ void PS2Runtime::run()
+         m_debugUiShutdownCallback(*this, m_debugUiUserData);
+         m_debugUiInitialized = false;
+     }
++    presentFilter.unload();
+     UnloadTexture(frameTex);
+     CloseWindow();
+ 
 diff --git a/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp b/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
 index f872edd..8031150 100644
 --- a/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
